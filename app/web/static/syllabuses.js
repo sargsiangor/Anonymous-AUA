@@ -192,10 +192,10 @@
     }
     const active = sylState.subjectFilter || "";
     const pills = [
-      `<button type="button" class="hn-filter-pill ${active === "" ? "active" : ""}" data-subject="" onclick="onSyllabusSubjectFilterChange(this.dataset.subject)">All Subjects</button>`,
+      `<button type="button" class="sched-filter-chip${active === "" ? " active" : ""}" data-subject="" onclick="onSyllabusSubjectFilterChange(this.dataset.subject)">All Subjects</button>`,
       ...subjects.map(
         (subj) =>
-          `<button type="button" class="hn-filter-pill ${active === subj ? "active" : ""}" data-subject="${escapeHtml(subj)}" onclick="onSyllabusSubjectFilterChange(this.dataset.subject)">${escapeHtml(subj)}</button>`
+          `<button type="button" class="sched-filter-chip${active === subj ? " active" : ""}" data-subject="${escapeHtml(subj)}" onclick="onSyllabusSubjectFilterChange(this.dataset.subject)">${escapeHtml(subj)}</button>`
       ),
     ];
     bar.innerHTML = pills.join("");

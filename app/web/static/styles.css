@@ -14478,7 +14478,7 @@ html[data-theme="christmas"] .home-ai-card {
     display: none;
   }
 
-  .syllabuses-subject-bar .hn-filter-pill {
+  .syllabuses-subject-bar .sched-filter-chip {
     flex-shrink: 0;
     scroll-snap-align: start;
     min-height: 36px;
