@@ -4476,13 +4476,14 @@ async def api_scan_syllabus_for_library(request: web.Request) -> web.Response:
     client_ip = get_client_ip(request)
     guest_hashes = _extract_guest_syllabus_token_hashes(request)
 
-    burst_key = str(user.id) if user else f"ip_{client_ip}"
-    allowed_burst, retry_burst = check_rate_limit("syllabus_lib_burst", burst_key, max_calls=12, window_sec=60)
-    if not allowed_burst:
-        return web.json_response(
-            {"ok": False, "error": f"Too many requests. Please wait {retry_burst}s."},
-            status=429,
-        )
+    if not is_admin:
+        burst_key = str(user.id) if user else f"ip_{client_ip}"
+        allowed_burst, retry_burst = check_rate_limit("syllabus_lib_burst", burst_key, max_calls=12, window_sec=60)
+        if not allowed_burst:
+            return web.json_response(
+                {"ok": False, "error": f"Too many requests. Please wait {retry_burst}s."},
+                status=429,
+            )
 
     try:
         reader = await request.multipart()
@@ -4572,20 +4573,21 @@ async def api_scan_syllabus_for_library(request: web.Request) -> web.Response:
                 status=409,
             )
 
-    if user:
-        ok_hr, retry_hr = check_rate_limit("syllabus_lib_scan_1h_u", str(user.id), max_calls=12, window_sec=3600)
-        if not ok_hr:
-            return web.json_response(
-                {"ok": False, "error": f"Hourly syllabus scan limit reached. Try again in {retry_hr}s."},
-                status=429,
-            )
-    else:
-        ok_hr, retry_hr = check_rate_limit("syllabus_lib_scan_1h_ip", f"ip_{client_ip}", max_calls=5, window_sec=3600)
-        if not ok_hr:
-            return web.json_response(
-                {"ok": False, "error": "Guest upload limit (5/hour) reached for this network. Sign in or try again later."},
-                status=429,
-            )
+    if not is_admin:
+        if user:
+            ok_hr, retry_hr = check_rate_limit("syllabus_lib_scan_1h_u", str(user.id), max_calls=12, window_sec=3600)
+            if not ok_hr:
+                return web.json_response(
+                    {"ok": False, "error": f"Hourly syllabus scan limit reached. Try again in {retry_hr}s."},
+                    status=429,
+                )
+        else:
+            ok_hr, retry_hr = check_rate_limit("syllabus_lib_scan_1h_ip", f"ip_{client_ip}", max_calls=5, window_sec=3600)
+            if not ok_hr:
+                return web.json_response(
+                    {"ok": False, "error": "Guest upload limit (5/hour) reached for this network. Sign in or try again later."},
+                    status=429,
+                )
 
     try:
         extracted = await scan_syllabus_with_ai(
@@ -4816,10 +4818,11 @@ async def api_update_syllabus(request: web.Request) -> web.Response:
     if not user and not manage_token:
         return web.json_response({"error": "Authentication or guest manage token required."}, status=401)
 
-    rl_key = str(user.id) if user else f"ip_{client_ip}"
-    allowed, retry = check_rate_limit("syllabus_lib_edit", rl_key, max_calls=15, window_sec=60)
-    if not allowed:
-        return web.json_response({"error": f"Rate limit reached. Please wait {retry}s."}, status=429)
+    if not is_admin:
+        rl_key = str(user.id) if user else f"ip_{client_ip}"
+        allowed, retry = check_rate_limit("syllabus_lib_edit", rl_key, max_calls=15, window_sec=60)
+        if not allowed:
+            return web.json_response({"error": f"Rate limit reached. Please wait {retry}s."}, status=429)
 
     course_code = normalize_course_code(data.get("course_code"))
     course_name = re.sub(r"\s+", " ", str(data.get("course_name") or "").strip())
@@ -6797,11 +6800,12 @@ async def api_gpa_parse_syllabus(request: web.Request) -> web.Response:
                     status=200,
                 )
 
-    # 2. Cache Miss: Enforce 30s cooldown, 5/hour, and 15/day per user and per IP
-    client_ip = get_client_ip(request)
-    rate_err = _check_syllabus_parse_rate_limits(user.id, client_ip)
-    if rate_err is not None:
-        return rate_err
+    # 2. Cache Miss: Enforce 30s cooldown, 5/hour, and 15/day per user and per IP (exempt admin)
+    if not is_web_admin(user):
+        client_ip = get_client_ip(request)
+        rate_err = _check_syllabus_parse_rate_limits(user.id, client_ip)
+        if rate_err is not None:
+            return rate_err
 
     # 3. Save deduplicated backup copy keyed by file_hash
     backup_filename = f"{file_hash}{ext}"
