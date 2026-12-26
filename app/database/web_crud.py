@@ -3261,6 +3261,7 @@ async def get_full_admin_stata_payload(
         (
             await session.execute(
                 select(
+                    AcademicFeedback.web_user_id,
                     AcademicFeedback.target_type,
                     AcademicFeedback.target_title,
                     AcademicFeedback.rating,
@@ -3273,15 +3274,21 @@ async def get_full_admin_stata_payload(
         ).all()
     )
     fb_total = len(all_feedbacks)
-    fb_local = sum(1 for r in all_feedbacks if r.remote_review_id is None)
+    fb_local = sum(1 for r in all_feedbacks if (r.web_user_id is not None or r.remote_review_id is None))
     fb_synced = fb_total - fb_local
     fb_pending_mod = sum(1 for r in all_feedbacks if (r.moderation_status or "approved") == "pending")
     fb_instructor = sum(1 for r in all_feedbacks if r.target_type == "instructor")
     fb_course = fb_total - fb_instructor
     fb_24h = sum(1 for r in all_feedbacks if _ensure_utc(r.created_at, now) >= day_ago)
     fb_30d = sum(1 for r in all_feedbacks if _ensure_utc(r.created_at, now) >= month_ago)
-    fb_local_24h = sum(1 for r in all_feedbacks if r.remote_review_id is None and _ensure_utc(r.created_at, now) >= day_ago)
-    fb_local_30d = sum(1 for r in all_feedbacks if r.remote_review_id is None and _ensure_utc(r.created_at, now) >= month_ago)
+    fb_local_24h = sum(
+        1 for r in all_feedbacks
+        if (r.web_user_id is not None or r.remote_review_id is None) and _ensure_utc(r.created_at, now) >= day_ago
+    )
+    fb_local_30d = sum(
+        1 for r in all_feedbacks
+        if (r.web_user_id is not None or r.remote_review_id is None) and _ensure_utc(r.created_at, now) >= month_ago
+    )
     fb_ratings = [float(r.rating or 5) for r in all_feedbacks]
     fb_dist = Counter(int(r.rating or 5) for r in all_feedbacks)
     fb_target_counts = Counter(r.target_title for r in all_feedbacks if r.target_title)
