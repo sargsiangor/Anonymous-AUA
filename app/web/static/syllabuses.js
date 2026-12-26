@@ -274,7 +274,10 @@
             onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openSyllabusDetailModal(${s.id});}">
             <div class="syllabus-card-top">
               <span class="syllabus-code-badge">${escapeHtml(s.course_code)}</span>
-              <span class="syllabus-ext-pill ${typeCls}">${escapeHtml(s.file_type_label || "PDF")}</span>
+              <div class="syllabus-card-top-right">
+                <span class="syllabus-ext-pill ${typeCls}">${escapeHtml(s.file_type_label || "PDF")}</span>
+                <span class="syllabus-card-chevron" aria-hidden="true">&rsaquo;</span>
+              </div>
             </div>
             <h3 class="syllabus-card-title" title="${escapeHtml(s.course_name)}">${escapeHtml(s.course_name)}</h3>
             <div class="syllabus-card-footer-meta">
@@ -480,7 +483,7 @@
         <code class="syllabus-filename-code">${escapeHtml(s.download_filename || "")}</code>
       </div>
 
-      <div class="syllabus-detail-actions">
+      <div class="syllabus-detail-actions syllabus-sticky-actions">
         <a href="${escapeHtml(s.download_url)}" class="btn-illuminated syllabus-download-btn"
           onclick="onSyllabusDownloadClick(${s.id})">
           ⬇ Download Syllabus

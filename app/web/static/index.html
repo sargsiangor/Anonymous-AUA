@@ -38,7 +38,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png?v=20261113_1" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/favicon-192x192.png?v=20261113_1" />
   <link rel="shortcut icon" href="/favicon.ico?v=20261113_1" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261227_1" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227_2" />
 </head>
 
 <body>
@@ -1699,7 +1699,7 @@
             fellow students.
           </p>
         </div>
-        <button type="button" class="btn-illuminated" onclick="openSyllabusUploadModal()">
+        <button type="button" class="btn-illuminated syllabuses-upload-cta" onclick="openSyllabusUploadModal()">
           + Upload Syllabus
         </button>
       </div>
@@ -1708,7 +1708,7 @@
         <div class="syllabuses-filter-top">
           <div class="hn-feed-search-wrap syllabuses-search-wrap">
             <input type="text" id="syllabusSearchInput" class="input-glass hn-feed-search-input"
-              placeholder="Search by course code (e.g. CS 121), course name, instructor, or term..."
+              placeholder="Search code (CS 121), course, instructor, or term..."
               oninput="onSyllabusSearchInput(this.value)" />
             <button type="button" id="syllabusSearchClearBtn" class="hn-search-clear-btn hidden"
               onclick="clearSyllabusSearch()" aria-label="Clear search">&times;</button>
@@ -1725,9 +1725,9 @@
               <option value="downloads">Most Downloaded</option>
             </select>
           </div>
-          <span id="syllabusesCountSummary" class="groups-count-summary"></span>
+          <span id="syllabusesCountSummary" class="groups-count-summary syllabuses-count-summary"></span>
         </div>
-        <div id="syllabusSubjectFilterBar" class="groups-semester-filter-bar" role="group"
+        <div id="syllabusSubjectFilterBar" class="groups-semester-filter-bar syllabuses-subject-bar" role="group"
           aria-label="Filter syllabuses by subject"></div>
       </div>
 
@@ -2902,7 +2902,7 @@
         <div id="syllabusScanErrorBox" class="syllabus-alert-box syllabus-alert-error hidden"></div>
         <div id="syllabusDuplicateNotice" class="syllabus-duplicate-card hidden"></div>
 
-        <div class="group-modal-actions" style="margin-top: 16px;">
+        <div class="group-modal-actions syllabus-sticky-actions" style="margin-top: 16px;">
           <button type="button" class="btn-glass group-cancel-btn" onclick="closeSyllabusUploadModal()">Cancel</button>
           <button type="button" id="syllabusScanBtn" class="btn-illuminated group-submit-btn"
             onclick="scanSelectedSyllabusFile()" disabled>
@@ -2965,7 +2965,7 @@
           </div>
         </label>
 
-        <div class="group-modal-actions">
+        <div class="group-modal-actions syllabus-sticky-actions">
           <button type="button" id="syllabusBackStepBtn" class="btn-glass group-cancel-btn"
             onclick="backToSyllabusStep1()">
             &larr; Change File
@@ -2982,7 +2982,7 @@
   <script src="/static/scheduler_themes.js?v=20261224_1"></script>
   <script src="/static/gened_tracker.js?v=20261223_2"></script>
   <script src="/static/have_need_v2.js?v=20261223_10"></script>
-  <script src="/static/syllabuses.js?v=20261227_1"></script>
+  <script src="/static/syllabuses.js?v=20261227_2"></script>
 </body>
 
 </html>
