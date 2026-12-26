@@ -2981,6 +2981,60 @@ async def _validate_and_normalize_have_need_body(
     return have_items, need_items, criteria, None
 
 
+_JUNK_CONTACT_WORDS = {
+    "none", "null", "n/a", "na", "nil", "no", "nope", "idk", "test", "testing",
+    "anon", "anonymous", "secret", "private", "hidden", "dm", "pm", "me",
+    "here", "asdf", "qwerty", "xxx", "abc", "abcd", "1234", "12345",
+}
+
+
+def validate_have_need_contact_dm(raw_contact: str, is_anonymous: bool = False) -> Tuple[str, Optional[str]]:
+    """Validate that a Have-Need contact method is actually reachable (blocks '.', '-', 'none', etc.)."""
+    s = re.sub(r"\s+", " ", (raw_contact or "").strip())[:128]
+    err_msg = (
+        "Please enter a reachable contact (e.g. an anonymous /invite link from @aua_anonymous_bot, "
+        "a Telegram @username, email, or phone number)."
+        if is_anonymous
+        else "Please enter a valid reachable contact (Telegram @username, t.me/... link, email, or phone number)."
+    )
+    if len(s) < 4:
+        return "", err_msg
+
+    alnum = re.sub(r"[^A-Za-z0-9]", "", s)
+    if len(alnum) < 3 or len(set(alnum.lower())) < 2:
+        return "", err_msg
+
+    low = s.lower().lstrip("@")
+    if low in _JUNK_CONTACT_WORDS:
+        return "", err_msg
+
+    # 1. Telegram / invite link
+    if re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/[A-Za-z0-9_?=&+/.-]{4,}$", s, re.IGNORECASE):
+        return s, None
+    # 2. @username (Telegram / IG / social handle)
+    if re.match(r"^@[A-Za-z0-9_.-]{4,36}$", s):
+        return s, None
+    # 3. Email address
+    if re.match(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$", s):
+        return s, None
+    # 4. Phone number (8-15 digits, optional +, spaces, hyphens, parens)
+    digits = re.sub(r"\D", "", s)
+    if 8 <= len(digits) <= 15 and re.match(r"^[\d\s+\-().]+$", s):
+        return s, None
+    # 5. Labeled social handle (e.g. 'ig: username', 'insta @handle', 'whatsapp +374...')
+    if re.match(
+        r"^(?:ig|insta|instagram|tg|telegram|fb|facebook|wa|whatsapp|viber|signal|snap|snapchat|mail|email|phone|tel)\s*[:\-]?\s*\S{4,}$",
+        s,
+        re.IGNORECASE,
+    ):
+        return s, None
+    # 6. Bare valid Telegram-style username (5-32 chars, letters/digits/underscore)
+    if re.match(r"^[A-Za-z][A-Za-z0-9_]{4,31}$", s):
+        return s, None
+
+    return "", err_msg
+
+
 @routes.post("/api/have-need")
 async def api_create_have_need(request: web.Request) -> web.Response:
     from app.services.have_need_engine import hash_guest_manage_token
@@ -3016,11 +3070,12 @@ async def api_create_have_need(request: web.Request) -> web.Response:
     notify_email = bool(data.get("notify_email", True)) if user else False
     is_anonymous = bool(data.get("is_anonymous", False))
 
-    if not contact_dm:
-        return web.json_response(
-            {"error": "Please provide a Telegram @username, /invite link, or contact method so students can reach you."},
-            status=400,
-        )
+    contact_dm, contact_err = validate_have_need_contact_dm(
+        str(data.get("contact_dm") or ""),
+        is_anonymous=is_anonymous,
+    )
+    if contact_err:
+        return web.json_response({"error": contact_err}, status=400)
 
     link_err = scan_web_text_for_malicious_links(f"{contact_dm} {notes} {guest_name}")
     if link_err:
@@ -3104,6 +3159,14 @@ async def api_update_have_need(request: web.Request) -> web.Response:
     guest_name = data.get("guest_name")
     notify_email = bool(data["notify_email"]) if ("notify_email" in data and user) else None
     is_anonymous = bool(data["is_anonymous"]) if "is_anonymous" in data else None
+
+    if contact_dm is not None:
+        contact_dm, contact_err = validate_have_need_contact_dm(
+            str(contact_dm),
+            is_anonymous=bool(is_anonymous),
+        )
+        if contact_err:
+            return web.json_response({"error": contact_err}, status=400)
 
     link_err = scan_web_text_for_malicious_links(f"{contact_dm or ''} {notes or ''} {guest_name or ''}")
     if link_err:

@@ -1084,8 +1084,34 @@ async function submitHaveNeedForm(e) {
   const notify_email = Boolean(document.getElementById("hnNotifyEmailCheckbox")?.checked);
   const is_anonymous = Boolean(document.getElementById("hnAnonymousCheckbox")?.checked);
 
-  if (!contact_dm) {
-    showToast("Please enter a Telegram @username, /invite link, or contact method.", true);
+function _isValidHaveNeedContact(raw) {
+  const s = String(raw || "").trim().replace(/\s+/g, " ");
+  if (s.length < 4 || s.length > 128) return false;
+  const alnum = s.replace(/[^A-Za-z0-9]/g, "");
+  if (alnum.length < 3 || new Set(alnum.toLowerCase()).size < 2) return false;
+  const junk = new Set([
+    "none", "null", "n/a", "na", "nil", "no", "nope", "idk", "test", "testing",
+    "anon", "anonymous", "secret", "private", "hidden", "dm", "pm", "me",
+    "here", "asdf", "qwerty", "xxx", "abc", "abcd", "1234", "12345",
+  ]);
+  if (junk.has(s.toLowerCase().replace(/^@+/, ""))) return false;
+  if (/^(?:https?:\/\/)?(?:t\.me|telegram\.me)\/[A-Za-z0-9_?=&+/.-]{4,}$/i.test(s)) return true;
+  if (/^@[A-Za-z0-9_.-]{4,36}$/.test(s)) return true;
+  if (/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(s)) return true;
+  const digits = s.replace(/\D/g, "");
+  if (digits.length >= 8 && digits.length <= 15 && /^[\d\s+\-().]+$/.test(s)) return true;
+  if (/^(?:ig|insta|instagram|tg|telegram|fb|facebook|wa|whatsapp|viber|signal|snap|snapchat|mail|email|phone|tel)\s*[:\-]?\s*\S{4,}$/i.test(s)) return true;
+  if (/^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(s)) return true;
+  return false;
+}
+
+  if (!_isValidHaveNeedContact(contact_dm)) {
+    showToast(
+      is_anonymous
+        ? "Enter a reachable contact — e.g. paste a /invite link from @aua_anonymous_bot, a @username, email, or phone."
+        : "Please enter a valid reachable contact (Telegram @username, t.me/... link, email, or phone).",
+      true
+    );
     document.getElementById("hnContactDm")?.focus();
     return;
   }
