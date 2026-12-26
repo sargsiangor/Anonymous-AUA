@@ -681,6 +681,7 @@ const VALID_VIEWS = [
   "scheduler",
   "have-need",
   "feedbacks",
+  "syllabuses",
   "anonymous",
   "free-rooms",
   "groups",
@@ -727,6 +728,8 @@ function switchView(viewName, pushHistory = true) {
   closeUserProfileModal();
   closeAuthModal();
   closeGroupModal();
+  if (typeof closeSyllabusDetailModal === "function") closeSyllabusDetailModal();
+  if (typeof closeSyllabusUploadModal === "function") closeSyllabusUploadModal();
   if (typeof closeEmojiPicker === "function") closeEmojiPicker();
   if (typeof closeProfileMenu === "function") closeProfileMenu();
   if (typeof closeGenEdLiveFinder === "function") closeGenEdLiveFinder();
@@ -788,6 +791,9 @@ function switchView(viewName, pushHistory = true) {
   } else if (viewName === "feedbacks") {
     trackWebEvent("view_feedbacks");
     initFeedbacksView();
+  } else if (viewName === "syllabuses") {
+    trackWebEvent("click_syllabuses");
+    if (typeof initSyllabusesView === "function") initSyllabusesView();
   } else if (viewName === "anonymous") {
     trackWebEvent("click_anonymous");
     stopAnonGroupsAutoRefresh();

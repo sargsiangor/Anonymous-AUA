@@ -709,6 +709,16 @@ async def init_db() -> None:
                 """
             )
         )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_course_syllabuses_content_sha256 ON course_syllabuses (content_sha256);"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_course_syllabuses_subject_code ON course_syllabuses (subject_prefix, course_code);"
+            )
+        )
 
 
 

@@ -38,7 +38,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png?v=20261113_1" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/favicon-192x192.png?v=20261113_1" />
   <link rel="shortcut icon" href="/favicon.ico?v=20261113_1" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261224_2" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227_1" />
 </head>
 
 <body>
@@ -88,6 +88,9 @@
           </button>
           <button class="nav-tab" data-view="feedbacks" onclick="switchView('feedbacks')">
             Feedbacks
+          </button>
+          <button class="nav-tab" data-view="syllabuses" onclick="switchView('syllabuses')">
+            Syllabuses
           </button>
           <button class="nav-tab" data-view="anonymous" onclick="switchView('anonymous')">
             Anonymous
@@ -315,6 +318,15 @@
             <div>
               <h3>Feedbacks <span class="arrow">&rarr;</span></h3>
               <p style="margin-top:6px;">Read and share student reviews and ratings for AUA instructors and courses.</p>
+            </div>
+          </div>
+
+          <div class="glass-card home-module-card hero-reveal-card" style="--card-d: 0.69s;"
+            onclick="switchView('syllabuses')">
+            <div>
+              <h3>Syllabuses <span class="arrow">&rarr;</span></h3>
+              <p style="margin-top:6px;">Browse, search, and share AUA course syllabuses with AI-extracted key takeaways
+                and instant PDF/DOCX downloads.</p>
             </div>
           </div>
 
@@ -1676,6 +1688,54 @@
     </section>
 
     <!-- ======================================================================
+         VIEW 1.8: <Syllabuses> Course Syllabuses Library
+         ====================================================================== -->
+    <section id="view-syllabuses" class="view-section">
+      <div class="section-header">
+        <div>
+          <h1 class="section-title">AUA Course Syllabuses</h1>
+          <p class="section-subtitle">
+            Browse and download AUA course syllabuses with AI-summarized key takeaways — or upload a PDF/DOCX to help
+            fellow students.
+          </p>
+        </div>
+        <button type="button" class="btn-illuminated" onclick="openSyllabusUploadModal()">
+          + Upload Syllabus
+        </button>
+      </div>
+
+      <div class="glass-panel syllabuses-filter-panel">
+        <div class="syllabuses-filter-top">
+          <div class="hn-feed-search-wrap syllabuses-search-wrap">
+            <input type="text" id="syllabusSearchInput" class="input-glass hn-feed-search-input"
+              placeholder="Search by course code (e.g. CS 121), course name, instructor, or term..."
+              oninput="onSyllabusSearchInput(this.value)" />
+            <button type="button" id="syllabusSearchClearBtn" class="hn-search-clear-btn hidden"
+              onclick="clearSyllabusSearch()" aria-label="Clear search">&times;</button>
+          </div>
+          <div class="syllabuses-filter-selects">
+            <select id="syllabusTermFilterSelect" class="select-glass syllabuses-select"
+              onchange="onSyllabusTermFilterChange(this.value)" aria-label="Filter by term">
+              <option value="">All Terms</option>
+            </select>
+            <select id="syllabusSortSelect" class="select-glass syllabuses-select"
+              onchange="onSyllabusSortChange(this.value)" aria-label="Sort syllabuses">
+              <option value="newest">Newest</option>
+              <option value="code">Course Code (A–Z)</option>
+              <option value="downloads">Most Downloaded</option>
+            </select>
+          </div>
+          <span id="syllabusesCountSummary" class="groups-count-summary"></span>
+        </div>
+        <div id="syllabusSubjectFilterBar" class="groups-semester-filter-bar" role="group"
+          aria-label="Filter syllabuses by subject"></div>
+      </div>
+
+      <div id="syllabusesGrid" class="syllabuses-grid"></div>
+      <div id="syllabusesPagination" class="pagination-bar"></div>
+    </section>
+
+    <!-- ======================================================================
          VIEW 2: <Anonymous> Indexed Posts & Synced /link Inbox
          ====================================================================== -->
     <section id="view-anonymous" class="view-section">
@@ -2793,10 +2853,136 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261224_9"></script>
+  <!-- ========================================================================
+       MODAL: Syllabus Detail Modal
+       ======================================================================== -->
+  <div id="syllabusDetailModal" class="modal-backdrop hidden"
+    onclick="if(event.target===this) closeSyllabusDetailModal()">
+    <div class="glass-panel modal-card syllabus-detail-modal-card" role="dialog" aria-modal="true"
+      aria-labelledby="syllabusDetailTitle">
+      <div class="modal-drag-handle"></div>
+      <button type="button" class="modal-close syllabus-modal-close" onclick="closeSyllabusDetailModal()"
+        aria-label="Close">&times;</button>
+      <div id="syllabusDetailBody"></div>
+    </div>
+  </div>
+
+  <!-- ========================================================================
+       MODAL: Upload / Edit Course Syllabus (2-Step AI Scan -> Review -> Publish)
+       ======================================================================== -->
+  <div id="syllabusUploadModal" class="modal-backdrop hidden"
+    onclick="if(event.target===this) closeSyllabusUploadModal()">
+    <div class="glass-panel modal-card syllabus-upload-modal-card" role="dialog" aria-modal="true"
+      aria-labelledby="syllabusUploadModalTitle">
+      <div class="modal-drag-handle"></div>
+      <button type="button" class="modal-close syllabus-modal-close" onclick="closeSyllabusUploadModal()"
+        aria-label="Close">&times;</button>
+
+      <div class="syllabus-modal-hero">
+        <h2 id="syllabusUploadModalTitle" class="group-modal-title">Upload Course Syllabus</h2>
+        <p id="syllabusUploadModalSubtitle" class="group-modal-subtitle">
+          Drop a PDF or DOCX syllabus — AI extracts the course details &amp; key takeaways in seconds.
+        </p>
+      </div>
+
+      <!-- STEP 1: File Picker & AI Scan -->
+      <div id="syllabusStep1Wrap">
+        <label id="syllabusDropzone" class="syllabus-upload-dropzone" for="syllabusFileInput">
+          <input type="file" id="syllabusFileInput" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            style="display:none;" onchange="handleSyllabusFileSelected(this)" />
+          <div class="syllabus-dropzone-icon" aria-hidden="true">📄</div>
+          <div id="syllabusDropzoneTitle" class="syllabus-dropzone-title">Click to choose or drag &amp; drop syllabus</div>
+          <div id="syllabusDropzoneSub" class="syllabus-dropzone-sub">PDF or DOCX &bull; Max 8 MB</div>
+        </label>
+
+        <div id="syllabusGuestTurnstileWrap" class="hn-turnstile-wrap hidden" style="margin-top: 12px;">
+          <div id="turnstileSlot_syllabuses" class="turnstile-slot"></div>
+        </div>
+
+        <div id="syllabusScanErrorBox" class="syllabus-alert-box syllabus-alert-error hidden"></div>
+        <div id="syllabusDuplicateNotice" class="syllabus-duplicate-card hidden"></div>
+
+        <div class="group-modal-actions" style="margin-top: 16px;">
+          <button type="button" class="btn-glass group-cancel-btn" onclick="closeSyllabusUploadModal()">Cancel</button>
+          <button type="button" id="syllabusScanBtn" class="btn-illuminated group-submit-btn"
+            onclick="scanSelectedSyllabusFile()" disabled>
+            ✦ Scan Syllabus
+          </button>
+        </div>
+      </div>
+
+      <!-- STEP 2: Review / Edit Extracted Fields & Publish -->
+      <form id="syllabusStep2Form" class="group-modal-form hidden" onsubmit="submitSyllabusForm(event)">
+        <div id="syllabusSimilarNotice" class="syllabus-alert-box syllabus-alert-info hidden"></div>
+
+        <div class="syllabus-form-row-2">
+          <div class="group-field-block">
+            <label class="field-label" for="syllabusCodeInput">Course Code *</label>
+            <input type="text" id="syllabusCodeInput" class="input-glass" placeholder="e.g. CS 121" maxlength="32"
+              oninput="updateSyllabusFilenamePreview()" required />
+          </div>
+          <div class="group-field-block">
+            <label class="field-label" for="syllabusTermInput">Term / Date (Optional)</label>
+            <input type="text" id="syllabusTermInput" class="input-glass" placeholder="e.g. Fall 2026" maxlength="64"
+              oninput="updateSyllabusFilenamePreview()" />
+          </div>
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="syllabusNameInput">Course Name *</label>
+          <input type="text" id="syllabusNameInput" class="input-glass" placeholder="e.g. Data Structures"
+            maxlength="200" oninput="updateSyllabusFilenamePreview()" required />
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="syllabusInstructorInput">Instructor (Optional)</label>
+          <input type="text" id="syllabusInstructorInput" class="input-glass" placeholder="e.g. Arpi Sargsyan"
+            maxlength="160" oninput="updateSyllabusFilenamePreview()" />
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="syllabusSummaryInput">Short Overview</label>
+          <textarea id="syllabusSummaryInput" class="textarea-glass" rows="2" maxlength="1200"
+            placeholder="1–2 short sentences describing what the course covers..."></textarea>
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="syllabusHighlightsInput">Most Important Parts to Consider (one per line)</label>
+          <textarea id="syllabusHighlightsInput" class="textarea-glass" rows="4"
+            placeholder="Grading: Midterm 25%, Final 35%, HW 30%, Participation 10%&#10;Attendance: Mandatory, max 3 unexcused absences&#10;Late policy: -10% per day, lowest quiz dropped"></textarea>
+        </div>
+
+        <div class="syllabus-filename-preview-box">
+          <span class="syllabus-filename-label">Download filename:</span>
+          <code id="syllabusFilenamePreview" class="syllabus-filename-code">AUA_Syllabus.pdf</code>
+        </div>
+
+        <label id="syllabusAnonCheckboxRow" class="group-anon-checkbox-row hidden" for="syllabusAnonymousCheckbox">
+          <input type="checkbox" id="syllabusAnonymousCheckbox" class="hn-match-checkbox" />
+          <div class="hn-match-toggle-text">
+            <div class="hn-match-toggle-title">Upload anonymously</div>
+            <div class="hn-match-toggle-sub">Hide your name from this syllabus listing.</div>
+          </div>
+        </label>
+
+        <div class="group-modal-actions">
+          <button type="button" id="syllabusBackStepBtn" class="btn-glass group-cancel-btn"
+            onclick="backToSyllabusStep1()">
+            &larr; Change File
+          </button>
+          <button type="submit" id="syllabusPublishBtn" class="btn-illuminated group-submit-btn">
+            Publish Syllabus
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261227_1"></script>
   <script src="/static/scheduler_themes.js?v=20261224_1"></script>
   <script src="/static/gened_tracker.js?v=20261223_2"></script>
   <script src="/static/have_need_v2.js?v=20261223_10"></script>
+  <script src="/static/syllabuses.js?v=20261227_1"></script>
 </body>
 
 </html>

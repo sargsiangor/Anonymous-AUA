@@ -1631,6 +1631,48 @@ class GroupChatPollVote(Base):
         return f"<GroupChatPollVote poll={self.poll_id} user={self.user_id} opt={self.option_index}>"
 
 
+class CourseSyllabus(Base):
+    """Community-uploaded AUA course syllabus (PDF/DOCX) with AI-extracted summary & duplicate hashes."""
+    __tablename__ = "course_syllabuses"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    web_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("web_users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    guest_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    file_sha256: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    content_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    course_code: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    subject_prefix: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    course_name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
+    instructor: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    term_label: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False, server_default=text("''"))
+    highlights_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False, server_default=text("'[]'"))
+    stored_filename: Mapped[str] = mapped_column(String(128), nullable=False)
+    file_ext: Mapped[str] = mapped_column(String(16), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    file_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    download_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    is_anonymous: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default=text("false"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    author = relationship("WebUser", foreign_keys=[web_user_id])
+
+    __table_args__ = (
+        Index("ix_course_syllabuses_subject_code", "subject_prefix", "course_code"),
+    )
+
+    def __repr__(self) -> str:
+        return f"<CourseSyllabus id={self.id} code={self.course_code!r} name={self.course_name!r}>"
+
+
+
 
 
 

@@ -70,6 +70,7 @@ implementation_plan.md
 # User Uploads
 uploads/
 syllabus_backups/
+syllabus_library/
 
 # Tor Hidden Service Private Keys (Strictly Private)
 tor_keys/

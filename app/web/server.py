@@ -45,6 +45,7 @@ from app.database.models import (
     AcademicFeedback,
     AnonymousInbox,
     Course,
+    CourseSyllabus,
     HaveNeedPost,
     InboxMessage,
     SpamChatMessage,
@@ -67,6 +68,7 @@ from app.database.web_crud import (
     has_duplicate_user_feedback_comment,
     upsert_academic_feedback,
     create_anon_post_comment,
+    create_course_syllabus,
     create_have_need_post,
     create_spam_chat_message,
     create_telegram_group,
@@ -76,19 +78,23 @@ from app.database.web_crud import (
     create_web_registration_otp,
     delete_academic_feedback,
     delete_anon_post_comment,
+    delete_course_syllabus,
     delete_have_need_post,
     delete_or_anonymize_web_user,
     delete_spam_chat_message,
     delete_telegram_group,
     delete_user_course,
     edit_spam_chat_message,
+    find_duplicate_course_syllabus,
     find_reciprocal_have_need_matches,
+    find_similar_course_syllabus,
     find_smart_have_need_matches,
     generate_web_sync_code,
     get_active_semester_label,
     get_anon_comment_reactions_map,
     get_anon_post_comment_counts,
     get_anon_post_reactions_map,
+    get_course_syllabus_by_id,
     get_feedback_catalog,
     get_full_admin_stata_payload,
     get_message_reactions,
@@ -104,15 +110,18 @@ from app.database.web_crud import (
     get_web_user_by_email,
     get_web_user_by_id,
     get_web_user_persistent_invite_link,
+    increment_syllabus_download_count,
     list_academic_feedbacks,
     list_anon_post_comments,
     list_anonymous_public_posts,
     list_available_course_semesters,
+    list_course_syllabuses,
     list_gened_catalog_courses,
     list_have_need_posts,
     get_public_anonymous_group_category_counts,
     list_public_anonymous_group_chats,
     list_spam_chat_messages_for_user,
+    list_syllabus_filter_options,
     list_telegram_group_semester_options,
     list_telegram_groups,
     list_user_courses,
@@ -134,6 +143,7 @@ from app.database.web_crud import (
     toggle_anon_comment_reaction,
     toggle_anon_post_reaction,
     toggle_spam_chat_reaction,
+    update_course_syllabus,
     update_have_need_post,
     update_telegram_group,
     update_user_course,
@@ -167,6 +177,27 @@ from app.services.email_verification import (
 from app.services.jenzareviews_sync import (
     get_jenzareviews_sync_status,
     jenzareviews_sync_worker,
+)
+from app.services.syllabus_library import (
+    ALLOWED_LIBRARY_EXTENSIONS,
+    MAX_LIBRARY_UPLOAD_BYTES,
+    SYLLABUS_LIBRARY_DIR,
+    SyllabusLibraryAIError,
+    build_content_disposition_header,
+    build_download_filename,
+    clean_highlights_list,
+    compute_content_sha256,
+    delete_stored_syllabus_file,
+    extract_library_document_text,
+    extract_subject_prefix,
+    normalize_course_code,
+    normalize_term_label,
+    peek_staged_syllabus,
+    persist_staged_file,
+    pop_staged_syllabus,
+    scan_syllabus_with_ai,
+    stage_scanned_syllabus,
+    validate_library_file,
 )
 from app.services.link_shield import URL_REGEX, LinkShield
 from app.services.sonis_scraper import sync_courses_from_sonis
@@ -1099,6 +1130,61 @@ def serialize_group(
         "author_inbox_link": "" if (is_anon or is_deleted) else ((u.inbox_link or "") if u else ""),
         "is_deleted": False if is_anon else is_deleted,
         "created_at": g.created_at.isoformat() if g.created_at else None,
+    }
+
+
+def serialize_syllabus(
+    s: CourseSyllabus,
+    current_user_id: Optional[int] = None,
+    is_admin: bool = False,
+    guest_token_hashes: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    u = s.author
+    is_deleted = getattr(u, "is_deleted", False) or (u and u.name == "Deleted Account")
+    is_guest_owner = bool(
+        guest_token_hashes and getattr(s, "guest_token_hash", None) in guest_token_hashes
+    )
+    is_owner = bool(
+        (current_user_id and s.web_user_id == current_user_id and not is_deleted) or is_guest_owner
+    )
+    can_edit = bool(is_owner or is_admin)
+    can_delete = bool(is_owner or is_admin)
+    is_anon = bool(getattr(s, "is_anonymous", False)) or s.web_user_id is None
+    try:
+        raw_hl = json.loads(s.highlights_json or "[]")
+        highlights = raw_hl if isinstance(raw_hl, list) else []
+    except Exception:
+        highlights = []
+    download_filename = build_download_filename(
+        s.course_code, s.course_name, s.instructor, s.term_label, s.file_ext
+    )
+    ext_low = (s.file_ext or ".pdf").lower()
+    return {
+        "id": s.id,
+        "course_code": s.course_code,
+        "subject_prefix": s.subject_prefix,
+        "course_name": s.course_name,
+        "instructor": s.instructor or "",
+        "term_label": s.term_label or "",
+        "summary": s.summary or "",
+        "highlights": highlights,
+        "file_ext": ext_low,
+        "file_type_label": "PDF" if ext_low == ".pdf" else "DOCX",
+        "can_preview_pdf": ext_low == ".pdf",
+        "file_size_bytes": int(s.file_size_bytes or 0),
+        "download_count": int(s.download_count or 0),
+        "download_filename": download_filename,
+        "download_url": f"/api/syllabuses/{s.id}/download",
+        "preview_url": f"/api/syllabuses/{s.id}/download?inline=1" if ext_low == ".pdf" else "",
+        "is_owner": is_owner,
+        "can_edit": can_edit,
+        "can_delete": can_delete,
+        "is_anonymous": is_anon,
+        "author_id": None if is_anon else (u.id if u else s.web_user_id),
+        "author_name": "Anonymous Student" if is_anon else ("Deleted Account" if is_deleted else (u.name if u else "AUA Student")),
+        "author_avatar": "" if is_anon else ("/static/bot-logo.svg" if is_deleted else ((u.avatar_url or "") if u else "")),
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+        "updated_at": s.updated_at.isoformat() if s.updated_at else None,
     }
 
 
@@ -4284,6 +4370,587 @@ async def api_delete_group(request: web.Request) -> web.Response:
             return web.json_response({"error": "Group not found or not owned by you."}, status=404)
 
     return web.json_response({"ok": True})
+
+
+# ------------------------------------------------------------------------------
+# 6B. Course Syllabuses Library (<Syllabuses>)
+# ------------------------------------------------------------------------------
+
+def _extract_guest_syllabus_token_hashes(request: web.Request) -> Set[str]:
+    from app.services.have_need_engine import hash_guest_manage_token
+
+    raw_hdr = (request.headers.get("X-Guest-Syllabus-Tokens") or "").strip()
+    if not raw_hdr:
+        return set()
+    out: Set[str] = set()
+    for part in raw_hdr.split(",")[:40]:
+        tok = part.strip()
+        if 16 <= len(tok) <= 128:
+            out.add(hash_guest_manage_token(tok))
+    return out
+
+
+def _syllabus_staging_owner_key(user: Optional[WebUser], client_ip: str) -> str:
+    return f"u:{user.id}" if user else f"ip:{client_ip or 'unknown'}"
+
+
+@routes.get("/api/syllabuses")
+async def api_list_syllabuses(request: web.Request) -> web.Response:
+    user = await get_current_web_user(request)
+    is_admin = bool(user and is_web_admin(user))
+    guest_hashes = _extract_guest_syllabus_token_hashes(request)
+    q = (request.query.get("q") or "").strip()
+    subject_filter = (request.query.get("subject") or "").strip()
+    term_filter = (request.query.get("term") or "").strip()
+    sort_by = (request.query.get("sort") or "newest").strip().lower()
+    if sort_by not in ("newest", "code", "downloads"):
+        sort_by = "newest"
+    try:
+        page = max(1, int(request.query.get("page", "1")))
+        per_page = min(36, max(4, int(request.query.get("per_page", "16"))))
+    except ValueError:
+        page, per_page = 1, 16
+
+    async with get_db_session() as session:
+        items, total, total_pages = await list_course_syllabuses(
+            session=session,
+            search_query=q,
+            subject_filter=subject_filter,
+            term_filter=term_filter,
+            sort_by=sort_by,
+            page=page,
+            per_page=per_page,
+        )
+        available_subjects, available_terms = await list_syllabus_filter_options(session)
+        uid = user.id if user else None
+        serialized = [
+            serialize_syllabus(s, current_user_id=uid, is_admin=is_admin, guest_token_hashes=guest_hashes)
+            for s in items
+        ]
+
+    return web.json_response(
+        {
+            "syllabuses": serialized,
+            "available_subjects": available_subjects,
+            "available_terms": available_terms,
+            "page": min(page, total_pages),
+            "per_page": per_page,
+            "total": total,
+            "total_pages": total_pages,
+        }
+    )
+
+
+@routes.get("/api/syllabuses/{syllabus_id}")
+async def api_get_syllabus(request: web.Request) -> web.Response:
+    try:
+        syllabus_id = int(request.match_info["syllabus_id"])
+    except ValueError:
+        return web.json_response({"error": "Invalid syllabus ID."}, status=400)
+
+    user = await get_current_web_user(request)
+    is_admin = bool(user and is_web_admin(user))
+    guest_hashes = _extract_guest_syllabus_token_hashes(request)
+
+    async with get_db_session() as session:
+        row = await get_course_syllabus_by_id(session, syllabus_id)
+        if not row:
+            return web.json_response({"error": "Syllabus not found."}, status=404)
+        return web.json_response(
+            {
+                "syllabus": serialize_syllabus(
+                    row,
+                    current_user_id=user.id if user else None,
+                    is_admin=is_admin,
+                    guest_token_hashes=guest_hashes,
+                )
+            }
+        )
+
+
+@routes.post("/api/syllabuses/scan")
+async def api_scan_syllabus_for_library(request: web.Request) -> web.Response:
+    """Step 1: Validate PDF/DOCX, check exact + content duplicates (0 AI tokens), then scan via Gemini."""
+    user = await get_current_web_user(request)
+    is_admin = bool(user and is_web_admin(user))
+    client_ip = get_client_ip(request)
+    guest_hashes = _extract_guest_syllabus_token_hashes(request)
+
+    burst_key = str(user.id) if user else f"ip_{client_ip}"
+    allowed_burst, retry_burst = check_rate_limit("syllabus_lib_burst", burst_key, max_calls=12, window_sec=60)
+    if not allowed_burst:
+        return web.json_response(
+            {"ok": False, "error": f"Too many requests. Please wait {retry_burst}s."},
+            status=429,
+        )
+
+    try:
+        reader = await request.multipart()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Invalid multipart upload request."}, status=400)
+
+    file_bytes: Optional[bytes] = None
+    filename = "syllabus.pdf"
+    turnstile_token = ""
+
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == "file":
+            filename = (part.filename or "syllabus.pdf").strip()
+            chunks = bytearray()
+            while True:
+                chunk = await part.read_chunk(65536)
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > MAX_LIBRARY_UPLOAD_BYTES:
+                    return web.json_response(
+                        {"ok": False, "error": "File size exceeds the 8 MB limit for syllabuses."},
+                        status=413,
+                    )
+            file_bytes = bytes(chunks)
+        elif part.name == "turnstile_token":
+            turnstile_token = (await part.text()).strip()
+
+    if not file_bytes:
+        return web.json_response({"ok": False, "error": "Please choose a PDF or DOCX syllabus file."}, status=400)
+
+    ext = extract_syllabus_upload_extension(filename)
+    if ext not in ALLOWED_LIBRARY_EXTENSIONS:
+        return web.json_response(
+            {"ok": False, "error": "Only .pdf and .docx syllabus files are supported."},
+            status=400,
+        )
+
+    is_valid, mime_type, val_err = await asyncio.to_thread(validate_library_file, file_bytes, ext)
+    if not is_valid:
+        return web.json_response({"ok": False, "error": val_err or "Invalid syllabus file."}, status=400)
+
+    turnstile_verified = bool(user)
+    if not user:
+        ts_err = await _require_turnstile_if_enabled(
+            {"turnstile_token": turnstile_token},
+            client_ip,
+            endpoint="syllabuses_guest",
+        )
+        if ts_err is not None:
+            return ts_err
+        turnstile_verified = True
+
+    file_sha256 = hashlib.sha256(file_bytes).hexdigest()
+    extracted_text = await asyncio.to_thread(extract_library_document_text, file_bytes, ext)
+    content_sha256 = compute_content_sha256(extracted_text)
+
+    async with get_db_session() as session:
+        existing, match_type = await find_duplicate_course_syllabus(
+            session,
+            file_sha256=file_sha256,
+            content_sha256=content_sha256,
+        )
+        if existing is not None:
+            existing_payload = serialize_syllabus(
+                existing,
+                current_user_id=user.id if user else None,
+                is_admin=is_admin,
+                guest_token_hashes=guest_hashes,
+            )
+            msg = (
+                "This exact syllabus file is already uploaded!"
+                if match_type == "exact_file"
+                else "A syllabus with the exact same content is already uploaded!"
+            )
+            return web.json_response(
+                {
+                    "ok": False,
+                    "duplicate": True,
+                    "match_type": match_type,
+                    "error": msg,
+                    "existing_syllabus": existing_payload,
+                },
+                status=409,
+            )
+
+    if user:
+        ok_hr, retry_hr = check_rate_limit("syllabus_lib_scan_1h_u", str(user.id), max_calls=12, window_sec=3600)
+        if not ok_hr:
+            return web.json_response(
+                {"ok": False, "error": f"Hourly syllabus scan limit reached. Try again in {retry_hr}s."},
+                status=429,
+            )
+    else:
+        ok_hr, retry_hr = check_rate_limit("syllabus_lib_scan_1h_ip", f"ip_{client_ip}", max_calls=5, window_sec=3600)
+        if not ok_hr:
+            return web.json_response(
+                {"ok": False, "error": "Guest upload limit (5/hour) reached for this network. Sign in or try again later."},
+                status=429,
+            )
+
+    try:
+        extracted = await scan_syllabus_with_ai(
+            raw_bytes=file_bytes,
+            ext=ext,
+            mime_type=mime_type,
+            extracted_text=extracted_text,
+            filename=filename,
+            file_sha256=file_sha256,
+            content_sha256=content_sha256,
+        )
+    except SyllabusLibraryAIError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=exc.status_code)
+
+    if not extracted.get("is_valid_syllabus"):
+        return web.json_response(
+            {
+                "ok": False,
+                "error": extracted.get("rejection_reason")
+                or "This file does not appear to be a university course syllabus.",
+            },
+            status=422,
+        )
+
+    owner_key = _syllabus_staging_owner_key(user, client_ip)
+    scan_token = stage_scanned_syllabus(
+        raw_bytes=file_bytes,
+        ext=ext,
+        mime_type=mime_type,
+        file_sha256=file_sha256,
+        content_sha256=content_sha256,
+        owner_key=owner_key,
+        turnstile_verified=turnstile_verified,
+    )
+
+    similar_payload = None
+    if extracted.get("course_code"):
+        async with get_db_session() as session:
+            similar = await find_similar_course_syllabus(
+                session,
+                course_code=extracted["course_code"],
+                instructor=extracted.get("instructor"),
+                term_label=extracted.get("term_label"),
+            )
+            if similar is not None:
+                similar_payload = serialize_syllabus(
+                    similar,
+                    current_user_id=user.id if user else None,
+                    is_admin=is_admin,
+                    guest_token_hashes=guest_hashes,
+                )
+
+    filename_preview = build_download_filename(
+        extracted.get("course_code") or "",
+        extracted.get("course_name") or "",
+        extracted.get("instructor"),
+        extracted.get("term_label"),
+        ext,
+    )
+
+    return web.json_response(
+        {
+            "ok": True,
+            "scan_token": scan_token,
+            "file_ext": ext,
+            "file_size_bytes": len(file_bytes),
+            "filename_preview": filename_preview,
+            "extracted": {
+                "course_code": extracted.get("course_code") or "",
+                "course_name": extracted.get("course_name") or "",
+                "instructor": extracted.get("instructor") or "",
+                "term_label": extracted.get("term_label") or "",
+                "summary": extracted.get("summary") or "",
+                "highlights": extracted.get("highlights") or [],
+            },
+            "similar_syllabus": similar_payload,
+        }
+    )
+
+
+@routes.post("/api/syllabuses")
+async def api_create_syllabus(request: web.Request) -> web.Response:
+    """Step 2: Publish a previously scanned & user-verified syllabus into the permanent library."""
+    from app.services.have_need_engine import hash_guest_manage_token
+
+    user = await get_current_web_user(request)
+    is_admin = bool(user and is_web_admin(user))
+    client_ip = get_client_ip(request)
+
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Invalid JSON body."}, status=400)
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body."}, status=400)
+
+    scan_token = str(data.get("scan_token") or "").strip()
+    owner_key = _syllabus_staging_owner_key(user, client_ip)
+    staged = peek_staged_syllabus(scan_token, owner_key)
+    if not staged:
+        return web.json_response(
+            {"error": "Your scanned syllabus expired or was not found. Please upload and scan the file again."},
+            status=400,
+        )
+
+    if not user and not staged.get("turnstile_verified"):
+        ts_err = await _require_turnstile_if_enabled(data, client_ip, endpoint="syllabuses_guest")
+        if ts_err is not None:
+            return ts_err
+
+    course_code = normalize_course_code(data.get("course_code"))
+    course_name = re.sub(r"\s+", " ", str(data.get("course_name") or "").strip())
+    instructor = re.sub(r"\s+", " ", str(data.get("instructor") or "").strip())[:160] or None
+    term_label = normalize_term_label(data.get("term_label"))
+    summary = re.sub(r"\s+", " ", str(data.get("summary") or "").strip())[:1200]
+    highlights = clean_highlights_list(data.get("highlights"))
+    is_anonymous = bool(data.get("is_anonymous", False)) if user else True
+
+    if len(course_code) < 2 or len(course_code) > 32:
+        return web.json_response({"error": "Please enter a valid course code (e.g. CS 121, CHSS 241)."}, status=400)
+    if len(course_name) < 2 or len(course_name) > 200:
+        return web.json_response({"error": "Course name must be between 2 and 200 characters."}, status=400)
+
+    link_err = scan_web_text_for_malicious_links(f"{course_code} {course_name} {instructor or ''} {summary} {' '.join(highlights)}")
+    if link_err:
+        return web.json_response({"error": link_err}, status=400)
+
+    staged = pop_staged_syllabus(scan_token, owner_key)
+    if not staged:
+        return web.json_response({"error": "Scanned file already published or expired."}, status=400)
+
+    async with get_db_session() as session:
+        existing, match_type = await find_duplicate_course_syllabus(
+            session,
+            file_sha256=staged["file_sha256"],
+            content_sha256=staged.get("content_sha256"),
+        )
+        if existing is not None:
+            try:
+                Path(staged["staging_path"]).unlink(missing_ok=True)
+            except Exception:
+                pass
+            return web.json_response(
+                {
+                    "ok": False,
+                    "duplicate": True,
+                    "match_type": match_type,
+                    "error": "This syllabus was already uploaded!",
+                    "existing_syllabus": serialize_syllabus(
+                        existing,
+                        current_user_id=user.id if user else None,
+                        is_admin=is_admin,
+                    ),
+                },
+                status=409,
+            )
+
+        stored_filename = persist_staged_file(staged["staging_path"], staged["file_ext"])
+        raw_manage_token: Optional[str] = None
+        token_hash: Optional[str] = None
+        if not user:
+            raw_manage_token = secrets.token_urlsafe(24)
+            token_hash = hash_guest_manage_token(raw_manage_token)
+
+        subject_prefix = extract_subject_prefix(course_code)
+        try:
+            row = await create_course_syllabus(
+                session,
+                web_user_id=user.id if user else None,
+                guest_token_hash=token_hash,
+                file_sha256=staged["file_sha256"],
+                content_sha256=staged.get("content_sha256"),
+                course_code=course_code,
+                subject_prefix=subject_prefix,
+                course_name=course_name,
+                instructor=instructor,
+                term_label=term_label,
+                summary=summary,
+                highlights=highlights,
+                stored_filename=stored_filename,
+                file_ext=staged["file_ext"],
+                mime_type=staged["mime_type"],
+                file_size_bytes=int(staged["file_size_bytes"]),
+                is_anonymous=is_anonymous,
+            )
+        except Exception:
+            delete_stored_syllabus_file(stored_filename)
+            raise
+
+        guest_hashes = {token_hash} if token_hash else set()
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "syllabus": serialize_syllabus(
+                row,
+                current_user_id=user.id if user else None,
+                is_admin=is_admin,
+                guest_token_hashes=guest_hashes,
+            ),
+        }
+        if raw_manage_token:
+            payload["manage_token"] = raw_manage_token
+        return web.json_response(payload)
+
+
+@routes.put("/api/syllabuses/{syllabus_id}")
+async def api_update_syllabus(request: web.Request) -> web.Response:
+    from app.services.have_need_engine import hash_guest_manage_token
+
+    user = await get_current_web_user(request)
+    is_admin = bool(user and is_web_admin(user))
+    client_ip = get_client_ip(request)
+
+    try:
+        syllabus_id = int(request.match_info["syllabus_id"])
+    except ValueError:
+        return web.json_response({"error": "Invalid syllabus ID."}, status=400)
+
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            return web.json_response({"error": "Invalid JSON body."}, status=400)
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body."}, status=400)
+
+    manage_token = (
+        str(data.get("manage_token") or request.headers.get("X-Manage-Token") or "").strip() or None
+    )
+    if not user and not manage_token:
+        return web.json_response({"error": "Authentication or guest manage token required."}, status=401)
+
+    rl_key = str(user.id) if user else f"ip_{client_ip}"
+    allowed, retry = check_rate_limit("syllabus_lib_edit", rl_key, max_calls=15, window_sec=60)
+    if not allowed:
+        return web.json_response({"error": f"Rate limit reached. Please wait {retry}s."}, status=429)
+
+    course_code = normalize_course_code(data.get("course_code"))
+    course_name = re.sub(r"\s+", " ", str(data.get("course_name") or "").strip())
+    instructor = re.sub(r"\s+", " ", str(data.get("instructor") or "").strip())[:160] or None
+    term_label = normalize_term_label(data.get("term_label"))
+    summary = re.sub(r"\s+", " ", str(data.get("summary") or "").strip())[:1200]
+    highlights = clean_highlights_list(data.get("highlights"))
+    is_anonymous = bool(data.get("is_anonymous", False)) if (user and "is_anonymous" in data) else None
+
+    if len(course_code) < 2 or len(course_code) > 32:
+        return web.json_response({"error": "Please enter a valid course code."}, status=400)
+    if len(course_name) < 2 or len(course_name) > 200:
+        return web.json_response({"error": "Course name must be between 2 and 200 characters."}, status=400)
+
+    link_err = scan_web_text_for_malicious_links(f"{course_code} {course_name} {instructor or ''} {summary} {' '.join(highlights)}")
+    if link_err:
+        return web.json_response({"error": link_err}, status=400)
+
+    async with get_db_session() as session:
+        updated = await update_course_syllabus(
+            session,
+            syllabus_id=syllabus_id,
+            course_code=course_code,
+            subject_prefix=extract_subject_prefix(course_code),
+            course_name=course_name,
+            instructor=instructor,
+            term_label=term_label,
+            summary=summary,
+            highlights=highlights,
+            is_anonymous=is_anonymous,
+            web_user_id=user.id if user else None,
+            manage_token=manage_token,
+            is_admin=is_admin,
+        )
+        if not updated:
+            return web.json_response({"error": "Syllabus not found or not owned by you."}, status=404)
+
+        guest_hashes = {hash_guest_manage_token(manage_token)} if manage_token else set()
+        return web.json_response(
+            {
+                "ok": True,
+                "syllabus": serialize_syllabus(
+                    updated,
+                    current_user_id=user.id if user else None,
+                    is_admin=is_admin,
+                    guest_token_hashes=guest_hashes,
+                ),
+            }
+        )
+
+
+@routes.delete("/api/syllabuses/{syllabus_id}")
+async def api_delete_syllabus(request: web.Request) -> web.Response:
+    user = await get_current_web_user(request)
+    is_admin = bool(user and is_web_admin(user))
+    manage_token = (
+        request.headers.get("X-Manage-Token") or request.query.get("manage_token") or ""
+    ).strip() or None
+    if not user and not manage_token:
+        return web.json_response({"error": "Authentication or guest manage token required."}, status=401)
+
+    try:
+        syllabus_id = int(request.match_info["syllabus_id"])
+    except ValueError:
+        return web.json_response({"error": "Invalid syllabus ID."}, status=400)
+
+    async with get_db_session() as session:
+        deleted_filename = await delete_course_syllabus(
+            session,
+            syllabus_id=syllabus_id,
+            web_user_id=user.id if user else None,
+            manage_token=manage_token,
+            is_admin=is_admin,
+        )
+        if not deleted_filename:
+            return web.json_response({"error": "Syllabus not found or not owned by you."}, status=404)
+
+    delete_stored_syllabus_file(deleted_filename)
+    return web.json_response({"ok": True})
+
+
+@routes.get("/api/syllabuses/{syllabus_id}/download")
+async def api_download_syllabus(request: web.Request) -> web.StreamResponse:
+    """Serve a syllabus file with a meaningful renamed filename, noindex headers, and optional PDF preview."""
+    try:
+        syllabus_id = int(request.match_info["syllabus_id"])
+    except ValueError:
+        return web.json_response({"error": "Invalid syllabus ID."}, status=400)
+
+    inline_req = (request.query.get("inline") or "").strip().lower() in ("1", "true", "yes")
+
+    async with get_db_session() as session:
+        row = await get_course_syllabus_by_id(session, syllabus_id)
+        if not row:
+            return web.json_response({"error": "Syllabus not found."}, status=404)
+
+        safe_stored = Path(row.stored_filename or "").name
+        file_path = SYLLABUS_LIBRARY_DIR / safe_stored
+        if not safe_stored or safe_stored != row.stored_filename or not file_path.is_file():
+            return web.json_response({"error": "Syllabus file is unavailable on server."}, status=404)
+
+        is_pdf = (row.file_ext or "").lower() == ".pdf"
+        serve_inline = inline_req and is_pdf
+        download_name = build_download_filename(
+            row.course_code,
+            row.course_name,
+            row.instructor,
+            row.term_label,
+            row.file_ext,
+        )
+        mime_type = row.mime_type or (
+            "application/pdf"
+            if is_pdf
+            else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        if not serve_inline:
+            await increment_syllabus_download_count(session, syllabus_id)
+
+    headers = {
+        "Content-Type": mime_type,
+        "Content-Disposition": build_content_disposition_header(download_name, inline=serve_inline),
+        "X-Content-Type-Options": "nosniff",
+        "X-Robots-Tag": "noindex, nofollow",
+        "Cache-Control": "private, max-age=3600",
+        "Content-Security-Policy": (
+            "default-src 'none'; object-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+            if serve_inline
+            else "sandbox"
+        ),
+    }
+    return web.FileResponse(file_path, headers=headers)
 
 
 # ------------------------------------------------------------------------------

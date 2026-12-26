@@ -37,6 +37,7 @@ from app.database.models import (
     BotActivitySnapshot,
     ChatInvite,
     Course,
+    CourseSyllabus,
     GenEdCatalogCourse,
     GroupChat,
     GroupChatMember,
@@ -4607,3 +4608,303 @@ async def upsert_user_gened_state(
         session.add(row)
     await session.commit()
     return clean
+
+
+# ==============================================================================
+# Course Syllabuses Library CRUD
+# ==============================================================================
+
+async def find_duplicate_course_syllabus(
+    session: AsyncSession,
+    file_sha256: str,
+    content_sha256: Optional[str] = None,
+) -> Tuple[Optional[CourseSyllabus], Optional[str]]:
+    """Return (existing_syllabus, match_type) if exact file or identical extracted text already exists."""
+    clean_file_hash = (file_sha256 or "").strip().lower()
+    if clean_file_hash:
+        stmt_exact = (
+            select(CourseSyllabus)
+            .options(selectinload(CourseSyllabus.author))
+            .where(CourseSyllabus.file_sha256 == clean_file_hash)
+            .limit(1)
+        )
+        exact_row = (await session.execute(stmt_exact)).scalar_one_or_none()
+        if exact_row is not None:
+            return exact_row, "exact_file"
+
+    clean_content_hash = (content_sha256 or "").strip().lower()
+    if clean_content_hash:
+        stmt_content = (
+            select(CourseSyllabus)
+            .options(selectinload(CourseSyllabus.author))
+            .where(CourseSyllabus.content_sha256 == clean_content_hash)
+            .order_by(CourseSyllabus.created_at.asc())
+            .limit(1)
+        )
+        content_row = (await session.execute(stmt_content)).scalar_one_or_none()
+        if content_row is not None:
+            return content_row, "same_content"
+
+    return None, None
+
+
+async def find_similar_course_syllabus(
+    session: AsyncSession,
+    course_code: str,
+    instructor: Optional[str] = None,
+    term_label: Optional[str] = None,
+    exclude_id: Optional[int] = None,
+) -> Optional[CourseSyllabus]:
+    """Soft lookup for an existing syllabus with the same course code (and matching instructor/term when provided)."""
+    clean_code = (course_code or "").strip().upper()
+    if not clean_code:
+        return None
+    stmt = (
+        select(CourseSyllabus)
+        .options(selectinload(CourseSyllabus.author))
+        .where(func.upper(CourseSyllabus.course_code) == clean_code)
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(CourseSyllabus.id != exclude_id)
+    if instructor and instructor.strip():
+        stmt = stmt.where(
+            CourseSyllabus.instructor.is_not(None),
+            func.lower(CourseSyllabus.instructor) == instructor.strip().lower(),
+        )
+    if term_label and term_label.strip():
+        stmt = stmt.where(
+            CourseSyllabus.term_label.is_not(None),
+            func.lower(CourseSyllabus.term_label) == term_label.strip().lower(),
+        )
+    stmt = stmt.order_by(CourseSyllabus.created_at.desc()).limit(1)
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def get_course_syllabus_by_id(
+    session: AsyncSession,
+    syllabus_id: int,
+) -> Optional[CourseSyllabus]:
+    stmt = (
+        select(CourseSyllabus)
+        .options(selectinload(CourseSyllabus.author))
+        .where(CourseSyllabus.id == syllabus_id)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def list_syllabus_filter_options(session: AsyncSession) -> Tuple[List[str], List[str]]:
+    """Return sorted distinct subject prefixes (e.g. CS, CHSS, BUS) and term labels from stored syllabuses."""
+    subj_rows = (
+        await session.execute(
+            select(CourseSyllabus.subject_prefix)
+            .where(CourseSyllabus.subject_prefix.is_not(None), CourseSyllabus.subject_prefix != "")
+            .distinct()
+            .order_by(CourseSyllabus.subject_prefix.asc())
+        )
+    ).scalars().all()
+    subjects = [str(s).strip().upper() for s in subj_rows if str(s).strip()]
+
+    term_rows = (
+        await session.execute(
+            select(CourseSyllabus.term_label)
+            .where(CourseSyllabus.term_label.is_not(None), CourseSyllabus.term_label != "")
+            .distinct()
+        )
+    ).scalars().all()
+    terms_clean = [str(t).strip() for t in term_rows if str(t).strip()]
+
+    def _term_sort_key(label: str) -> Tuple[int, int, str]:
+        m_yr = re.search(r"(20\d{2})", label)
+        year = int(m_yr.group(1)) if m_yr else 0
+        low = label.lower()
+        season = 3 if "fall" in low else (2 if "summer" in low else (1 if "spring" in low else 0))
+        return (-year, -season, low)
+
+    terms_sorted = sorted(set(terms_clean), key=_term_sort_key)
+    return subjects, terms_sorted
+
+
+async def list_course_syllabuses(
+    session: AsyncSession,
+    search_query: str = "",
+    subject_filter: str = "",
+    term_filter: str = "",
+    sort_by: str = "newest",
+    page: int = 1,
+    per_page: int = 16,
+) -> Tuple[List[CourseSyllabus], int, int]:
+    """Search, filter, sort, and paginate uploaded course syllabuses (default 16/page for 4x4 grid)."""
+    filters = []
+    q = (search_query or "").strip()
+    if q:
+        pattern = f"%{q}%"
+        compact_q = re.sub(r"\s+", "", q)
+        compact_pat = f"%{compact_q}%"
+        filters.append(
+            or_(
+                CourseSyllabus.course_code.ilike(pattern),
+                func.replace(CourseSyllabus.course_code, " ", "").ilike(compact_pat),
+                CourseSyllabus.course_name.ilike(pattern),
+                CourseSyllabus.instructor.ilike(pattern),
+                CourseSyllabus.term_label.ilike(pattern),
+                CourseSyllabus.summary.ilike(pattern),
+            )
+        )
+
+    subj = (subject_filter or "").strip().upper()
+    if subj and subj != "ALL":
+        filters.append(func.upper(CourseSyllabus.subject_prefix) == subj)
+
+    term = (term_filter or "").strip()
+    if term and term.lower() != "all":
+        filters.append(func.lower(CourseSyllabus.term_label) == term.lower())
+
+    count_stmt = select(func.count(CourseSyllabus.id))
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+    total = int((await session.execute(count_stmt)).scalar_one() or 0)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    safe_page = max(1, min(page, total_pages))
+
+    stmt = select(CourseSyllabus).options(selectinload(CourseSyllabus.author))
+    if filters:
+        stmt = stmt.where(*filters)
+
+    if sort_by == "code":
+        stmt = stmt.order_by(CourseSyllabus.course_code.asc(), CourseSyllabus.created_at.desc())
+    elif sort_by == "downloads":
+        stmt = stmt.order_by(CourseSyllabus.download_count.desc(), CourseSyllabus.created_at.desc())
+    else:
+        stmt = stmt.order_by(CourseSyllabus.created_at.desc(), CourseSyllabus.id.desc())
+
+    stmt = stmt.offset((safe_page - 1) * per_page).limit(per_page)
+    rows = list((await session.execute(stmt)).scalars().all())
+    return rows, total, total_pages
+
+
+async def create_course_syllabus(
+    session: AsyncSession,
+    *,
+    web_user_id: Optional[int],
+    guest_token_hash: Optional[str],
+    file_sha256: str,
+    content_sha256: Optional[str],
+    course_code: str,
+    subject_prefix: str,
+    course_name: str,
+    instructor: Optional[str],
+    term_label: Optional[str],
+    summary: str,
+    highlights: List[str],
+    stored_filename: str,
+    file_ext: str,
+    mime_type: str,
+    file_size_bytes: int,
+    is_anonymous: bool = False,
+) -> CourseSyllabus:
+    row = CourseSyllabus(
+        web_user_id=web_user_id,
+        guest_token_hash=guest_token_hash,
+        file_sha256=file_sha256.lower(),
+        content_sha256=content_sha256.lower() if content_sha256 else None,
+        course_code=course_code[:32],
+        subject_prefix=subject_prefix[:16],
+        course_name=course_name[:200],
+        instructor=instructor[:160] if instructor else None,
+        term_label=term_label[:64] if term_label else None,
+        summary=summary[:1200],
+        highlights_json=json.dumps(highlights[:8], ensure_ascii=False),
+        stored_filename=stored_filename[:128],
+        file_ext=file_ext[:16],
+        mime_type=mime_type[:128],
+        file_size_bytes=max(0, int(file_size_bytes)),
+        is_anonymous=bool(is_anonymous) if web_user_id is not None else True,
+    )
+    session.add(row)
+    await session.commit()
+    return await get_course_syllabus_by_id(session, row.id) or row
+
+
+async def update_course_syllabus(
+    session: AsyncSession,
+    *,
+    syllabus_id: int,
+    course_code: str,
+    subject_prefix: str,
+    course_name: str,
+    instructor: Optional[str],
+    term_label: Optional[str],
+    summary: str,
+    highlights: List[str],
+    is_anonymous: Optional[bool] = None,
+    web_user_id: Optional[int] = None,
+    manage_token: Optional[str] = None,
+    is_admin: bool = False,
+) -> Optional[CourseSyllabus]:
+    from app.services.have_need_engine import hash_guest_manage_token
+
+    row = await get_course_syllabus_by_id(session, syllabus_id)
+    if not row:
+        return None
+
+    authorized = bool(is_admin)
+    if not authorized and web_user_id is not None and row.web_user_id == web_user_id:
+        authorized = True
+    if not authorized and manage_token and row.guest_token_hash:
+        if hmac.compare_digest(row.guest_token_hash, hash_guest_manage_token(manage_token)):
+            authorized = True
+    if not authorized:
+        return None
+
+    row.course_code = course_code[:32]
+    row.subject_prefix = subject_prefix[:16]
+    row.course_name = course_name[:200]
+    row.instructor = instructor[:160] if instructor else None
+    row.term_label = term_label[:64] if term_label else None
+    row.summary = summary[:1200]
+    row.highlights_json = json.dumps(highlights[:8], ensure_ascii=False)
+    if is_anonymous is not None and row.web_user_id is not None:
+        row.is_anonymous = bool(is_anonymous)
+    row.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    return await get_course_syllabus_by_id(session, row.id) or row
+
+
+async def delete_course_syllabus(
+    session: AsyncSession,
+    *,
+    syllabus_id: int,
+    web_user_id: Optional[int] = None,
+    manage_token: Optional[str] = None,
+    is_admin: bool = False,
+) -> Optional[str]:
+    """Delete a syllabus row if authorized; returns stored_filename on success so caller can remove file."""
+    from app.services.have_need_engine import hash_guest_manage_token
+
+    row = await get_course_syllabus_by_id(session, syllabus_id)
+    if not row:
+        return None
+
+    authorized = bool(is_admin)
+    if not authorized and web_user_id is not None and row.web_user_id == web_user_id:
+        authorized = True
+    if not authorized and manage_token and row.guest_token_hash:
+        if hmac.compare_digest(row.guest_token_hash, hash_guest_manage_token(manage_token)):
+            authorized = True
+    if not authorized:
+        return None
+
+    stored_name = row.stored_filename
+    await session.delete(row)
+    await session.commit()
+    return stored_name
+
+
+async def increment_syllabus_download_count(session: AsyncSession, syllabus_id: int) -> None:
+    await session.execute(
+        update(CourseSyllabus)
+        .where(CourseSyllabus.id == syllabus_id)
+        .values(download_count=CourseSyllabus.download_count + 1)
+    )
+    await session.commit()
