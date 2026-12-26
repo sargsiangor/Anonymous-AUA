@@ -28,6 +28,7 @@ from app.database.crud import (
 from app.database.models import (
     AcademicFeedback,
     AIUsageLog,
+    AnonymousDropQueue,
     AnonymousInbox,
     AnonymousPostComment,
     AnonymousPostCommentReaction,
@@ -38,9 +39,13 @@ from app.database.models import (
     ChatInvite,
     Course,
     CourseSyllabus,
+    GROUP_CHAT_CATEGORIES,
     GenEdCatalogCourse,
     GroupChat,
     GroupChatMember,
+    GroupChatMessage,
+    GroupChatPoll,
+    GroupChatPollVote,
     HaveNeedPost,
     InboxMessage,
     JenzaProfessor,
@@ -3251,7 +3256,7 @@ async def get_full_admin_stata_payload(
     wu_other = max(0, wu_total - wu_students - wu_alumni)
 
     # 4. Web Modules Detailed Breakdown
-    # Feedbacks
+    # Feedbacks (including hardened moderation status)
     all_feedbacks = list(
         (
             await session.execute(
@@ -3261,6 +3266,7 @@ async def get_full_admin_stata_payload(
                     AcademicFeedback.rating,
                     AcademicFeedback.remote_review_id,
                     AcademicFeedback.is_anonymous,
+                    AcademicFeedback.moderation_status,
                     AcademicFeedback.created_at,
                 )
             )
@@ -3269,44 +3275,219 @@ async def get_full_admin_stata_payload(
     fb_total = len(all_feedbacks)
     fb_local = sum(1 for r in all_feedbacks if r.remote_review_id is None)
     fb_synced = fb_total - fb_local
+    fb_pending_mod = sum(1 for r in all_feedbacks if (r.moderation_status or "approved") == "pending")
     fb_instructor = sum(1 for r in all_feedbacks if r.target_type == "instructor")
     fb_course = fb_total - fb_instructor
     fb_24h = sum(1 for r in all_feedbacks if _ensure_utc(r.created_at, now) >= day_ago)
     fb_30d = sum(1 for r in all_feedbacks if _ensure_utc(r.created_at, now) >= month_ago)
+    fb_local_24h = sum(1 for r in all_feedbacks if r.remote_review_id is None and _ensure_utc(r.created_at, now) >= day_ago)
+    fb_local_30d = sum(1 for r in all_feedbacks if r.remote_review_id is None and _ensure_utc(r.created_at, now) >= month_ago)
     fb_ratings = [float(r.rating or 5) for r in all_feedbacks]
     fb_dist = Counter(int(r.rating or 5) for r in all_feedbacks)
     fb_target_counts = Counter(r.target_title for r in all_feedbacks if r.target_title)
     fb_top_targets = [{"name": name, "count": cnt} for name, cnt in fb_target_counts.most_common(8)]
     jenza_prof_count = (await session.execute(select(func.count(JenzaProfessor.id)))).scalar_one() or 0
 
-    # Have-Need
+    # Have-Need & Giveaways v2
     hn_posts = list((await session.execute(select(HaveNeedPost))).scalars().all())
     hn_total = len(hn_posts)
     hn_active = sum(1 for h in hn_posts if h.is_active)
     hn_email_enabled = sum(1 for h in hn_posts if h.notify_email)
     hn_24h = sum(1 for h in hn_posts if _ensure_utc(h.created_at, now) >= day_ago)
-    # Count active reciprocal swap pairs
+    hn_source_web = sum(1 for h in hn_posts if (h.source or "web") == "web" and h.web_user_id is not None)
+    hn_source_guest = sum(1 for h in hn_posts if h.web_user_id is None and (h.source or "web") != "telegram")
+    hn_source_tg = sum(1 for h in hn_posts if (h.source or "") == "telegram")
+    hn_giveaways_active = 0
     active_hn = [h for h in hn_posts if h.is_active]
-    pair_map: Dict[Tuple[int, int], int] = Counter((h.have_course_id, h.need_course_id) for h in active_hn)
+    for h in active_hn:
+        try:
+            crit = json.loads(h.need_criteria_json or "{}")
+            if isinstance(crit, dict) and crit.get("is_giveaway"):
+                hn_giveaways_active += 1
+        except Exception:
+            pass
+    hn_swaps_active = max(0, hn_active - hn_giveaways_active)
+    pair_map: Dict[Tuple[Optional[int], Optional[int]], int] = Counter(
+        (h.have_course_id, h.need_course_id) for h in active_hn if h.have_course_id and h.need_course_id
+    )
     reciprocal_matches = 0
     for h in active_hn:
-        if pair_map.get((h.need_course_id, h.have_course_id), 0) > 0:
+        if h.have_course_id and h.need_course_id and pair_map.get((h.need_course_id, h.have_course_id), 0) > 0:
             reciprocal_matches += 1
     reciprocal_swap_pairs = reciprocal_matches // 2
 
-    # Anonymous Public Posts & Tier 3 Moderation
+    # Anonymous Public Posts, Web/Tor Drop Queue, Comments & Reactions
     anon_posts = list((await session.execute(select(AnonymousPublicPost))).scalars().all())
     anon_total = len(anon_posts)
     anon_hidden = sum(1 for p in anon_posts if p.is_hidden)
     anon_visible = anon_total - anon_hidden
     anon_24h = sum(1 for p in anon_posts if _ensure_utc(p.created_at, now) >= day_ago)
+    anon_from_drop = sum(1 for p in anon_posts if (p.source or "telegram") == "web_drop")
+    anon_from_tg = anon_total - anon_from_drop
     anon_reports_total = (await session.execute(select(func.count(AnonymousPublicPostReport.id)))).scalar_one() or 0
+    anon_comments_total = (await session.execute(select(func.count(AnonymousPostComment.id)))).scalar_one() or 0
+    anon_post_reacts = (await session.execute(select(func.count(AnonymousPublicPostReaction.id)))).scalar_one() or 0
+    anon_comment_reacts = (await session.execute(select(func.count(AnonymousPostCommentReaction.id)))).scalar_one() or 0
+    drop_queue_pending = (
+        await session.execute(
+            select(func.count(AnonymousDropQueue.id)).where(AnonymousDropQueue.status == "queued")
+        )
+    ).scalar_one() or 0
+
+    # Course Syllabuses Library
+    syl_rows = list(
+        (
+            await session.execute(
+                select(
+                    CourseSyllabus.id,
+                    CourseSyllabus.course_code,
+                    CourseSyllabus.course_name,
+                    CourseSyllabus.subject_prefix,
+                    CourseSyllabus.instructor,
+                    CourseSyllabus.term_label,
+                    CourseSyllabus.file_ext,
+                    CourseSyllabus.download_count,
+                    CourseSyllabus.web_user_id,
+                    CourseSyllabus.created_at,
+                )
+            )
+        ).all()
+    )
+    syl_total = len(syl_rows)
+    syl_pdf = sum(1 for s in syl_rows if (s.file_ext or "").lower() == ".pdf")
+    syl_docx = syl_total - syl_pdf
+    syl_downloads_total = sum(int(s.download_count or 0) for s in syl_rows)
+    syl_24h = sum(1 for s in syl_rows if _ensure_utc(s.created_at, now) >= day_ago)
+    syl_30d = sum(1 for s in syl_rows if _ensure_utc(s.created_at, now) >= month_ago)
+    syl_guest = sum(1 for s in syl_rows if s.web_user_id is None)
+    syl_signed = syl_total - syl_guest
+    syl_subj_counts = Counter((s.subject_prefix or "OTHER").upper() for s in syl_rows)
+    syl_by_subject = [{"subject": subj, "count": int(cnt)} for subj, cnt in syl_subj_counts.most_common(10)]
+    syl_top_downloaded = [
+        {
+            "id": s.id,
+            "code": s.course_code,
+            "name": s.course_name,
+            "instructor": s.instructor or "",
+            "term": s.term_label or "",
+            "downloads": int(s.download_count or 0),
+        }
+        for s in sorted(syl_rows, key=lambda x: (-int(x.download_count or 0), -x.id))[:6]
+    ]
+
+    # Course Scheduler & Sonis Live Seats
+    sched_rows = list(
+        (
+            await session.execute(
+                select(UserScheduleState.user_id, UserScheduleState.plans_json, UserScheduleState.semester_label)
+            )
+        ).all()
+    )
+    sched_users_cnt = len({r.user_id for r in sched_rows})
+    sched_plans_total = 0
+    for r in sched_rows:
+        try:
+            plans_obj = json.loads(r.plans_json or "{}")
+            if isinstance(plans_obj, dict):
+                non_empty = sum(
+                    1
+                    for p in plans_obj.values()
+                    if isinstance(p, dict) and (len(p.get("courses") or []) > 0 or len(p.get("custom") or []) > 0)
+                )
+                sched_plans_total += max(1, non_empty)
+            else:
+                sched_plans_total += 1
+        except Exception:
+            sched_plans_total += 1
+    active_sem_label = await get_active_semester_label(session)
+    courses_cnt = (await session.execute(select(func.count(Course.id)))).scalar_one() or 0
+    courses_with_seats = (
+        await session.execute(select(func.count(Course.id)).where(Course.seats_total.is_not(None)))
+    ).scalar_one() or 0
+
+    # Trackers (GPA Tracker & GenEd Tracker)
+    gpa_courses_total = (await session.execute(select(func.count(UserCourse.id)))).scalar_one() or 0
+    gpa_unique_users = (await session.execute(select(func.count(func.distinct(UserCourse.user_id))))).scalar_one() or 0
+    gpa_cached_syl = (await session.execute(select(func.count(SyllabusCache.id)))).scalar_one() or 0
+    gened_rows = list((await session.execute(select(UserGenEdState.major_key))).all())
+    gened_users_cnt = len(gened_rows)
+    gened_catalog_cnt = (await session.execute(select(func.count(GenEdCatalogCourse.id)))).scalar_one() or 0
+    major_counts = Counter((r.major_key or "").strip().upper() for r in gened_rows if (r.major_key or "").strip())
+    top_majors = [{"major": m, "count": int(c)} for m, c in major_counts.most_common(6)]
 
     # Telegram Groups
-    tg_groups_cnt = (await session.execute(select(func.count(TelegramGroup.id)))).scalar_one() or 0
-    tg_groups_30d = (
-        await session.execute(select(func.count(TelegramGroup.id)).where(TelegramGroup.created_at >= month_ago))
+    tg_group_rows = list(
+        (
+            await session.execute(
+                select(TelegramGroup.web_user_id, TelegramGroup.semester_label, TelegramGroup.created_at)
+            )
+        ).all()
+    )
+    tg_groups_cnt = len(tg_group_rows)
+    tg_groups_30d = sum(1 for g in tg_group_rows if _ensure_utc(g.created_at, now) >= month_ago)
+    tg_groups_guest = sum(1 for g in tg_group_rows if g.web_user_id is None)
+    tg_groups_signed = tg_groups_cnt - tg_groups_guest
+    tg_groups_with_sem = sum(1 for g in tg_group_rows if (g.semester_label or "").strip())
+
+    # Anonymous Group Chats (Bot) & Vibe/Matchmaking Modes
+    gc_rows = list(
+        (
+            await session.execute(
+                select(GroupChat.id, GroupChat.category, GroupChat.is_active)
+            )
+        ).all()
+    )
+    gc_total = len(gc_rows)
+    gc_active = sum(1 for g in gc_rows if g.is_active)
+    gc_active_members = (
+        await session.execute(
+            select(func.count(GroupChatMember.id)).where(GroupChatMember.is_active.is_(True))
+        )
     ).scalar_one() or 0
+    gc_msgs_total = (await session.execute(select(func.count(GroupChatMessage.id)))).scalar_one() or 0
+    gc_msgs_24h = (
+        await session.execute(
+            select(func.count(GroupChatMessage.id)).where(GroupChatMessage.created_at >= day_ago)
+        )
+    ).scalar_one() or 0
+    gc_polls_total = (await session.execute(select(func.count(GroupChatPoll.id)))).scalar_one() or 0
+    gc_poll_votes_total = (await session.execute(select(func.count(GroupChatPollVote.id)))).scalar_one() or 0
+    gc_cat_meta = {c["key"]: c for c in GROUP_CHAT_CATEGORIES}
+    gc_cat_counts = Counter((g.category or "discussion") for g in gc_rows)
+    gc_by_category = [
+        {
+            "key": k,
+            "label": f'{gc_cat_meta.get(k, {}).get("emoji", "💬")} {gc_cat_meta.get(k, {}).get("short_label", k.title())}',
+            "count": int(v),
+        }
+        for k, v in gc_cat_counts.most_common(8)
+    ]
+
+    # Vibe Profiles & Live Matchmaking Search Modes
+    vibe_mbti_cnt = (
+        await session.execute(select(func.count(User.id)).where(User.mbti_type.is_not(None), User.mbti_type != ""))
+    ).scalar_one() or 0
+    vibe_interests_cnt = (
+        await session.execute(
+            select(func.count(User.id)).where(User.vibe_interests.is_not(None), User.vibe_interests != "")
+        )
+    ).scalar_one() or 0
+    mode_searching_rows = (
+        await session.execute(
+            select(User.search_mode, func.count(User.id))
+            .where(User.is_searching.is_(True))
+            .group_by(User.search_mode)
+        )
+    ).all()
+    searching_by_mode = {str(m or "preferences"): int(c) for m, c in mode_searching_rows}
+    mode_all_rows = (
+        await session.execute(
+            select(User.search_mode, func.count(User.id))
+            .where(User.search_mode.is_not(None))
+            .group_by(User.search_mode)
+        )
+    ).all()
+    users_by_mode = {str(m or "preferences"): int(c) for m, c in mode_all_rows}
 
     # Campus Global Chat & Reactions
     chat_msgs = list(
@@ -3319,9 +3500,8 @@ async def get_full_admin_stata_payload(
     chat_replies = sum(1 for m in chat_msgs if m.reply_to_id is not None)
     reactions_total = (await session.execute(select(func.count(SpamChatReaction.id)))).scalar_one() or 0
 
-    # Notifications & Courses
+    # Notifications
     total_notifications = (await session.execute(select(func.count(UserNotification.id)))).scalar_one() or 0
-    courses_cnt = (await session.execute(select(func.count(Course.id)))).scalar_one() or 0
 
     # 5. WebAnalyticsEvent Deep Breakdown + Daily Activity Trend (30d) + Top Search Queries
     all_events = list(
@@ -3429,6 +3609,24 @@ async def get_full_admin_stata_payload(
         "anonymous_chat_advanced": adv_chat,
         "ai_assistant": ai_stats,
         "bot_overview": bot_stats,
+        "bot_features": {
+            "group_chats": {
+                "total": gc_total,
+                "active": gc_active,
+                "active_members": int(gc_active_members),
+                "total_messages": int(gc_msgs_total),
+                "messages_24h": int(gc_msgs_24h),
+                "polls_total": int(gc_polls_total),
+                "poll_votes_total": int(gc_poll_votes_total),
+                "by_category": gc_by_category,
+            },
+            "vibe_and_modes": {
+                "mbti_completed": int(vibe_mbti_cnt),
+                "interests_completed": int(vibe_interests_cnt),
+                "searching_by_mode": searching_by_mode,
+                "users_by_mode": users_by_mode,
+            },
+        },
         "website": {
             "users": {
                 "total": wu_total,
@@ -3442,9 +3640,42 @@ async def get_full_admin_stata_payload(
             },
             "modules": {
                 "courses_catalog": int(courses_cnt),
+                "syllabuses": {
+                    "total": syl_total,
+                    "pdf_count": syl_pdf,
+                    "docx_count": syl_docx,
+                    "total_downloads": syl_downloads_total,
+                    "new_24h": syl_24h,
+                    "new_30d": syl_30d,
+                    "guest_uploads": syl_guest,
+                    "signed_in_uploads": syl_signed,
+                    "unique_subjects": len(syl_subj_counts),
+                    "by_subject": syl_by_subject,
+                    "top_downloaded": syl_top_downloaded,
+                },
+                "scheduler": {
+                    "users_with_schedule": sched_users_cnt,
+                    "total_plans": sched_plans_total,
+                    "sonis_courses": int(courses_cnt),
+                    "sonis_with_seats": int(courses_with_seats),
+                    "active_semester": active_sem_label or "",
+                },
+                "trackers": {
+                    "gpa_courses_total": int(gpa_courses_total),
+                    "gpa_unique_users": int(gpa_unique_users),
+                    "gpa_cached_syllabuses": int(gpa_cached_syl),
+                    "gened_users": gened_users_cnt,
+                    "gened_catalog_courses": int(gened_catalog_cnt),
+                    "top_majors": top_majors,
+                },
                 "have_need": {
                     "total": hn_total,
                     "active": hn_active,
+                    "swaps_active": hn_swaps_active,
+                    "giveaways_active": hn_giveaways_active,
+                    "source_web": hn_source_web,
+                    "source_guest": hn_source_guest,
+                    "source_telegram": hn_source_tg,
                     "email_alerts_enabled": hn_email_enabled,
                     "created_24h": hn_24h,
                     "reciprocal_swap_pairs": reciprocal_swap_pairs,
@@ -3452,6 +3683,9 @@ async def get_full_admin_stata_payload(
                 "feedbacks": {
                     "total": fb_total,
                     "local_submitted": fb_local,
+                    "local_24h": fb_local_24h,
+                    "local_30d": fb_local_30d,
+                    "pending_moderation": fb_pending_mod,
                     "jenzareviews_synced": fb_synced,
                     "professors_indexed": int(jenza_prof_count),
                     "instructor_reviews": fb_instructor,
@@ -3470,11 +3704,19 @@ async def get_full_admin_stata_payload(
                     "visible": anon_visible,
                     "hidden": anon_hidden,
                     "new_24h": anon_24h,
+                    "from_telegram": anon_from_tg,
+                    "from_web_drop": anon_from_drop,
+                    "drop_queue_pending": int(drop_queue_pending),
+                    "total_comments": int(anon_comments_total),
+                    "total_reactions": int(anon_post_reacts + anon_comment_reacts),
                     "community_reports": int(anon_reports_total),
                 },
                 "telegram_groups": {
                     "total": int(tg_groups_cnt),
                     "new_30d": int(tg_groups_30d),
+                    "guest_posted": tg_groups_guest,
+                    "signed_in_posted": tg_groups_signed,
+                    "with_semester": tg_groups_with_sem,
                 },
                 "campus_chat": {
                     "total_messages": chat_total,
