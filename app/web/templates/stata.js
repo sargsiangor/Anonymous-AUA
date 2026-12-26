@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const VALID_TABS = ["overview", "hub", "bot", "ai", "safety"];
+  const VALID_TABS = ["overview", "hub", "academic", "bot", "ai", "safety"];
   let dashboardPayload = null;
   let activeTab = "overview";
   let anonWindow = "24h";
@@ -572,7 +572,7 @@
           .join("")
       : `<tr><td colspan="3">No tracked web events yet.</td></tr>`;
 
-    // Expandable Searches & Majors
+    // Expandable Searches
     const topSearches = (an.top_searches || []).slice(0, 10);
     $("topSearchesTable").querySelector("tbody").innerHTML = topSearches.length
       ? topSearches
@@ -586,19 +586,205 @@
           )
           .join("")
       : `<tr><td colspan="3">No search queries recorded yet.</td></tr>`;
+  }
 
-    const topMajors = trk.top_majors || [];
-    $("topMajorsTable").querySelector("tbody").innerHTML = topMajors.length
-      ? topMajors
+  // =========================================================================
+  // TAB 2B: SCHEDULER & TRACKERS (Course Scheduler, GPA & GenEd Trackers)
+  // =========================================================================
+  function renderAcademicTab(data) {
+    const mods = (data.website && data.website.modules) || {};
+    const sched = mods.scheduler || {};
+    const trk = mods.trackers || {};
+    const byArea = trk.gened_by_area || {};
+    const byStatus = trk.gened_by_status || {};
+
+    const aiRatio =
+      (trk.gpa_courses_total || 0) > 0
+        ? Math.round(((trk.gpa_ai_parsed_courses || 0) * 100) / trk.gpa_courses_total)
+        : 0;
+    const gradedRatio =
+      (trk.gpa_assignments_total || 0) > 0
+        ? Math.round(((trk.gpa_assignments_graded || 0) * 100) / trk.gpa_assignments_total)
+        : 0;
+
+    const cards = [
+      {
+        accent: "accent-ice",
+        title: "Scheduler Adoption",
+        badge: `${fmtInt(sched.visits_total)} visits (${fmtInt(sched.visits_24h)} 24h)`,
+        badgeCls: "pill-ice",
+        value: fmtInt(sched.active_builders),
+        unit: `active builders (${fmtInt(sched.users_with_schedule)} saved)`,
+        meta: [
+          ["Non-empty plans", fmtInt(sched.total_plans)],
+          ["Avg courses/plan", fmtNum(sched.avg_courses_per_plan, 1)],
+          ["Multi-plan users", fmtInt(sched.multi_plan_users)],
+        ],
+      },
+      {
+        accent: "accent-violet",
+        title: "Course Picks & Custom Blocks",
+        badge: `${fmtInt(sched.users_with_custom_blocks)} custom users`,
+        badgeCls: "pill-muted",
+        value: fmtInt(sched.total_course_picks),
+        unit: "course slots planned",
+        meta: [
+          ["Personal blocks", fmtInt(sched.custom_blocks_total)],
+          ["Catalog total", fmtInt(sched.sonis_courses)],
+        ],
+      },
+      {
+        accent: "accent-amber",
+        title: `Live Sonis Seats (${sched.active_semester || "Current"})`,
+        badge: `${fmtNum(sched.avg_fill_rate_pct, 1)}% avg fill`,
+        badgeCls: "pill-amber",
+        value: fmtInt(sched.full_sections),
+        unit: `full / ${fmtInt(sched.open_sections)} open`,
+        meta: [
+          ["Active sections", fmtInt(sched.active_sem_sections)],
+          ["Total waitlisted", fmtInt(sched.total_waitlisted)],
+        ],
+      },
+      {
+        accent: "accent-emerald",
+        title: "GPA Tracker Usage",
+        badge: `${aiRatio}% AI-scanned`,
+        badgeCls: "pill-emerald",
+        value: fmtInt(trk.gpa_courses_total),
+        unit: `courses (${fmtInt(trk.gpa_unique_users)} users)`,
+        meta: [
+          ["Avg courses/user", fmtNum(trk.gpa_avg_courses_per_user, 1)],
+          ["Avg target grade", trk.gpa_avg_target_percent ? `${fmtNum(trk.gpa_avg_target_percent, 1)}%` : "—"],
+          ["Added 30d", `+${fmtInt(trk.gpa_courses_30d)}`],
+        ],
+      },
+      {
+        accent: "accent-ice",
+        title: "Assignments & Syllabus Cache",
+        badge: `${gradedRatio}% scored`,
+        badgeCls: "pill-ice",
+        value: fmtInt(trk.gpa_assignments_total),
+        unit: "graded items tracked",
+        meta: [
+          ["Scores entered", fmtInt(trk.gpa_assignments_graded)],
+          ["AI / Manual", `${fmtInt(trk.gpa_ai_parsed_courses)} / ${fmtInt(trk.gpa_manual_courses)}`],
+          ["Cached syllabuses", fmtInt(trk.gpa_cached_syllabuses)],
+        ],
+      },
+      {
+        accent: "accent-violet",
+        title: "GenEd Tracker Progress",
+        badge: `${fmtInt(trk.visits_total)} tracker visits`,
+        badgeCls: "pill-muted",
+        value: fmtInt(trk.gened_users),
+        unit: `students (${fmtInt(trk.gened_breadth_total)} courses)`,
+        meta: [
+          ["Majors set", fmtInt(trk.gened_users_with_major)],
+          ["Foundations active", fmtInt(trk.gened_foundations_users)],
+          ["GenEd catalog", fmtInt(trk.gened_catalog_courses)],
+        ],
+      },
+    ];
+
+    $("academicKpiGrid").innerHTML = cards.map(kpiCardHtml).join("");
+
+    // 1. Most Scheduled Courses Table
+    const topSched = sched.top_scheduled_courses || [];
+    $("schedTopCoursesSub").textContent = topSched.length
+      ? `Top sections across ${fmtInt(sched.active_builders)} active schedules (${sched.active_semester || "Sonis"})`
+      : "No courses added to schedules yet";
+    $("topScheduledCoursesTable").querySelector("tbody").innerHTML = topSched.length
+      ? topSched
+          .map((c) => {
+            const seatStr =
+              c.seats_total != null && c.seats_taken != null
+                ? `${c.seats_taken}/${c.seats_total}${c.seats_waiting > 0 ? ` (+${c.seats_waiting}w)` : ""}`
+                : "—";
+            return `
+              <tr>
+                <td><strong>${escapeHtml(c.code)}</strong><span class="table-sub">${escapeHtml(c.title)}${c.instructor ? ` · ${escapeHtml(c.instructor)}` : ""}</span></td>
+                <td class="num">${escapeHtml(seatStr)}</td>
+                <td class="num">${fmtInt(c.picks)}</td>
+              </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="3">No scheduled courses saved yet.</td></tr>`;
+
+    // 2. GenEd Breadth Areas & Completion Status Chart
+    $("genedAreasSub").textContent = `${fmtInt(trk.gened_breadth_total)} total breadth courses logged (${fmtInt(byStatus.completed)} completed, ${fmtInt(byStatus.in_progress)} in progress, ${fmtInt(byStatus.planned)} planned)`;
+    renderChart("chartGenedBreakdown", {
+      type: "bar",
+      data: {
+        labels: ["AH Area", "SS Area", "QS Area", "Completed", "In Progress", "Planned"],
+        datasets: [
+          {
+            label: "Courses",
+            data: [
+              byArea.AH || 0,
+              byArea.SS || 0,
+              byArea.QS || 0,
+              byStatus.completed || 0,
+              byStatus.in_progress || 0,
+              byStatus.planned || 0,
+            ],
+            backgroundColor: [
+              "rgba(244, 114, 182, 0.72)",
+              "rgba(56, 189, 248, 0.72)",
+              "rgba(167, 139, 250, 0.72)",
+              "rgba(52, 211, 153, 0.75)",
+              "rgba(251, 191, 36, 0.72)",
+              "rgba(148, 163, 184, 0.62)",
+            ],
+            borderRadius: 6,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+      },
+    });
+
+    // 3. GenEd Majors Chart
+    const majors = trk.top_majors || [];
+    renderChart("chartGenedMajors", {
+      type: "bar",
+      data: {
+        labels: majors.length ? majors.map((m) => m.major) : ["No majors selected yet"],
+        datasets: [
+          {
+            label: "Students",
+            data: majors.length ? majors.map((m) => m.count) : [0],
+            backgroundColor: "rgba(56, 189, 248, 0.72)",
+            borderRadius: 6,
+          },
+        ],
+      },
+      options: {
+        indexAxis: "y",
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: { x: { beginAtZero: true, ticks: { precision: 0 } } },
+      },
+    });
+
+    // 4. Most Tracked GenEd Courses Table
+    const topGened = trk.gened_top_courses || [];
+    $("topGenedCoursesTable").querySelector("tbody").innerHTML = topGened.length
+      ? topGened
           .map(
-            (m) => `
+            (g) => `
           <tr>
-            <td><strong>${escapeHtml(m.major)}</strong></td>
-            <td class="num">${fmtInt(m.count)}</td>
+            <td><strong>${escapeHtml(g.code)}</strong><span class="table-sub">${escapeHtml(g.title)}</span></td>
+            <td><span class="pill pill-ice">${escapeHtml(g.area)}</span></td>
+            <td class="num">${fmtInt(g.count)}</td>
           </tr>`
           )
           .join("")
-      : `<tr><td colspan="2">No majors selected in GenEd Tracker yet.</td></tr>`;
+      : `<tr><td colspan="3">No GenEd courses tracked yet.</td></tr>`;
   }
 
   // =========================================================================
@@ -1241,6 +1427,7 @@
   function renderActiveTab(data) {
     if (activeTab === "overview") renderOverviewTab(data);
     else if (activeTab === "hub") renderHubTab(data);
+    else if (activeTab === "academic") renderAcademicTab(data);
     else if (activeTab === "bot") renderBotTab(data);
     else if (activeTab === "ai") renderAiTab(data);
     else if (activeTab === "safety") renderSafetyTab(data);

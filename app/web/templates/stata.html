@@ -11,9 +11,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/stata/assets/stata.css?v=20261227_1" />
+  <link rel="stylesheet" href="/stata/assets/stata.css?v=20261227_2" />
   <script src="/static/vendor/chart.umd.min.js" defer></script>
-  <script src="/stata/assets/stata.js?v=20261227_1" defer></script>
+  <script src="/stata/assets/stata.js?v=20261227_2" defer></script>
 </head>
 <body>
   <div class="ambient-bg" aria-hidden="true"></div>
@@ -53,7 +53,10 @@
         📊 Overview
       </button>
       <button type="button" class="stata-tab" data-tab="hub" role="tab" aria-selected="false">
-        🌐 AUA Hub &amp; Academics
+        🌐 AUA Hub
+      </button>
+      <button type="button" class="stata-tab" data-tab="academic" role="tab" aria-selected="false">
+        📅 Scheduler &amp; Trackers
       </button>
       <button type="button" class="stata-tab" data-tab="bot" role="tab" aria-selected="false">
         🎭 Anonymous Bot
@@ -191,10 +194,10 @@
 
       <details class="expand-card">
         <summary>
-          <span>Top Campus Searches &amp; GenEd Majors</span>
+          <span>Top Campus Searches</span>
           <span class="expand-hint">Click to expand</span>
         </summary>
-        <div class="expand-body card-grid-2">
+        <div class="expand-body">
           <div class="table-wrap">
             <table class="data-table" id="topSearchesTable">
               <thead>
@@ -207,19 +210,90 @@
               <tbody></tbody>
             </table>
           </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- ======================================================================
+         TAB 2B: SCHEDULER & TRACKERS (Course Scheduler, GPA & GenEd Trackers)
+         ====================================================================== -->
+    <section id="tab-academic" class="tab-panel">
+      <div class="panel-intro">
+        <div>
+          <h2>Course Scheduler, GPA &amp; GenEd Trackers</h2>
+          <p>How students plan schedules, live Sonis seat utilization, syllabus grade tracking, and GenEd breadth progress.</p>
+        </div>
+      </div>
+
+      <div id="academicKpiGrid" class="kpi-grid"></div>
+
+      <div class="card-grid-2" style="margin-top: 18px;">
+        <article class="glass-card">
+          <div class="card-head">
+            <div>
+              <h3>Most Scheduled Courses</h3>
+              <span class="card-sub" id="schedTopCoursesSub">Popular course sections added to student schedules</span>
+            </div>
+          </div>
           <div class="table-wrap">
-            <table class="data-table" id="topMajorsTable">
+            <table class="data-table" id="topScheduledCoursesTable">
               <thead>
                 <tr>
-                  <th>GenEd Tracker Major</th>
+                  <th>Course</th>
+                  <th>Seats</th>
+                  <th class="num-col">Plans</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="glass-card">
+          <div class="card-head">
+            <div>
+              <h3>GenEd Breadth Areas &amp; Progress</h3>
+              <span class="card-sub" id="genedAreasSub">AH / SS / QS selections and completion status</span>
+            </div>
+          </div>
+          <div class="chart-box">
+            <canvas id="chartGenedBreakdown"></canvas>
+          </div>
+        </article>
+
+        <article class="glass-card">
+          <div class="card-head">
+            <div>
+              <h3>GenEd Tracker — Students by Major</h3>
+              <span class="card-sub">Selected undergraduate majors in GenEd Tracker</span>
+            </div>
+          </div>
+          <div class="chart-box">
+            <canvas id="chartGenedMajors"></canvas>
+          </div>
+        </article>
+
+        <article class="glass-card">
+          <div class="card-head">
+            <div>
+              <h3>Most Tracked GenEd Courses</h3>
+              <span class="card-sub">Breadth courses students add most frequently</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table" id="topGenedCoursesTable">
+              <thead>
+                <tr>
+                  <th>Course</th>
+                  <th>Area</th>
                   <th class="num-col">Students</th>
                 </tr>
               </thead>
               <tbody></tbody>
             </table>
           </div>
-        </div>
-      </details>
+        </article>
+      </div>
     </section>
 
     <!-- ======================================================================

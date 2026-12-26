@@ -3382,45 +3382,229 @@ async def get_full_admin_stata_payload(
         for s in sorted(syl_rows, key=lambda x: (-int(x.download_count or 0), -x.id))[:6]
     ]
 
-    # Course Scheduler & Sonis Live Seats
+    # Course Scheduler & Sonis Live Seats (Detailed)
     sched_rows = list(
         (
             await session.execute(
-                select(UserScheduleState.user_id, UserScheduleState.plans_json, UserScheduleState.semester_label)
+                select(
+                    UserScheduleState.user_id,
+                    UserScheduleState.plans_json,
+                    UserScheduleState.semester_label,
+                    UserScheduleState.updated_at,
+                )
             )
         ).all()
     )
-    sched_users_cnt = len({r.user_id for r in sched_rows})
+    sched_users_set = {r.user_id for r in sched_rows}
+    sched_users_cnt = len(sched_users_set)
+    sched_active_builders_set = set()
+    sched_multi_plan_users_set = set()
+    sched_custom_users_set = set()
     sched_plans_total = 0
+    sched_total_course_picks = 0
+    sched_custom_blocks_total = 0
+    sched_course_id_counts: Counter = Counter()
+
     for r in sched_rows:
         try:
             plans_obj = json.loads(r.plans_json or "{}")
-            if isinstance(plans_obj, dict):
-                non_empty = sum(
-                    1
-                    for p in plans_obj.values()
-                    if isinstance(p, dict) and (len(p.get("courses") or []) > 0 or len(p.get("custom") or []) > 0)
-                )
-                sched_plans_total += max(1, non_empty)
-            else:
-                sched_plans_total += 1
         except Exception:
-            sched_plans_total += 1
+            plans_obj = {}
+        if not isinstance(plans_obj, dict):
+            continue
+        user_non_empty_plans = 0
+        user_unique_courses_in_row = set()
+        for p in plans_obj.values():
+            if not isinstance(p, dict):
+                continue
+            c_ids = p.get("course_ids") or p.get("courses") or []
+            c_custom = p.get("custom_items") or p.get("custom") or []
+            if not isinstance(c_ids, list):
+                c_ids = []
+            if not isinstance(c_custom, list):
+                c_custom = []
+            if len(c_ids) > 0 or len(c_custom) > 0:
+                user_non_empty_plans += 1
+                sched_plans_total += 1
+                sched_total_course_picks += len(c_ids)
+                sched_custom_blocks_total += len(c_custom)
+                if len(c_custom) > 0:
+                    sched_custom_users_set.add(r.user_id)
+                for cid in c_ids:
+                    try:
+                        cid_int = int(cid)
+                        user_unique_courses_in_row.add(cid_int)
+                    except (TypeError, ValueError):
+                        pass
+        if user_non_empty_plans >= 1:
+            sched_active_builders_set.add(r.user_id)
+        if user_non_empty_plans >= 2:
+            sched_multi_plan_users_set.add(r.user_id)
+        for cid_int in user_unique_courses_in_row:
+            sched_course_id_counts[cid_int] += 1
+
+    sched_avg_courses_per_plan = (
+        round(sched_total_course_picks / sched_plans_total, 2) if sched_plans_total > 0 else 0.0
+    )
+
+    top_sched_courses: List[Dict[str, Any]] = []
+    if sched_course_id_counts:
+        top_cids = [cid for cid, _ in sched_course_id_counts.most_common(10)]
+        top_course_rows = (
+            await session.execute(select(Course).where(Course.id.in_(top_cids)))
+        ).scalars().all()
+        course_by_id = {c.id: c for c in top_course_rows}
+        for cid, picks in sched_course_id_counts.most_common(8):
+            c_obj = course_by_id.get(cid)
+            if not c_obj:
+                continue
+            top_sched_courses.append(
+                {
+                    "code": f"{c_obj.course_code} ({c_obj.section})" if c_obj.section else c_obj.course_code,
+                    "title": c_obj.course_title,
+                    "instructor": c_obj.instructor or "",
+                    "picks": int(picks),
+                    "seats_taken": c_obj.seats_taken,
+                    "seats_total": c_obj.seats_total,
+                    "seats_waiting": c_obj.seats_waiting,
+                }
+            )
+
     active_sem_label = await get_active_semester_label(session)
     courses_cnt = (await session.execute(select(func.count(Course.id)))).scalar_one() or 0
     courses_with_seats = (
         await session.execute(select(func.count(Course.id)).where(Course.seats_total.is_not(None)))
     ).scalar_one() or 0
 
-    # Trackers (GPA Tracker & GenEd Tracker)
-    gpa_courses_total = (await session.execute(select(func.count(UserCourse.id)))).scalar_one() or 0
-    gpa_unique_users = (await session.execute(select(func.count(func.distinct(UserCourse.user_id))))).scalar_one() or 0
+    active_sem_sections = 0
+    full_sections_cnt = 0
+    open_sections_cnt = 0
+    total_waitlisted = 0
+    fill_ratios: List[float] = []
+    if active_sem_label:
+        sem_courses = (
+            await session.execute(
+                select(Course.seats_taken, Course.seats_total, Course.seats_waiting)
+                .where(Course.semester_label == active_sem_label)
+            )
+        ).all()
+        active_sem_sections = len(sem_courses)
+        for st, sto, sw in sem_courses:
+            if sw and sw > 0:
+                total_waitlisted += int(sw)
+            if sto is not None and sto > 0 and st is not None:
+                if st >= sto:
+                    full_sections_cnt += 1
+                else:
+                    open_sections_cnt += 1
+                fill_ratios.append(min(100.0, (float(st) / float(sto)) * 100.0))
+    avg_fill_rate_pct = round(sum(fill_ratios) / len(fill_ratios), 1) if fill_ratios else 0.0
+
+    # Trackers (GPA Tracker & GenEd Tracker Detailed)
+    uc_rows = list(
+        (
+            await session.execute(
+                select(
+                    UserCourse.user_id,
+                    UserCourse.target_percent,
+                    UserCourse.syllabus_cache_id,
+                    UserCourse.assignments_json,
+                    UserCourse.created_at,
+                )
+            )
+        ).all()
+    )
+    gpa_courses_total = len(uc_rows)
+    gpa_unique_users = len({r.user_id for r in uc_rows})
+    gpa_ai_parsed_courses = sum(1 for r in uc_rows if r.syllabus_cache_id is not None)
+    gpa_manual_courses = gpa_courses_total - gpa_ai_parsed_courses
+    gpa_courses_30d = sum(1 for r in uc_rows if _ensure_utc(r.created_at, now) >= month_ago)
+    gpa_targets = [float(r.target_percent) for r in uc_rows if r.target_percent is not None]
+    gpa_avg_target = round(sum(gpa_targets) / len(gpa_targets), 1) if gpa_targets else 0.0
+    gpa_assignments_total = 0
+    gpa_assignments_graded = 0
+    for r in uc_rows:
+        try:
+            assigns = json.loads(r.assignments_json or "[]")
+            if isinstance(assigns, list):
+                gpa_assignments_total += len(assigns)
+                for a in assigns:
+                    if isinstance(a, dict) and a.get("score") not in (None, ""):
+                        gpa_assignments_graded += 1
+        except Exception:
+            pass
+    gpa_avg_courses_per_user = (
+        round(gpa_courses_total / gpa_unique_users, 2) if gpa_unique_users > 0 else 0.0
+    )
     gpa_cached_syl = (await session.execute(select(func.count(SyllabusCache.id)))).scalar_one() or 0
-    gened_rows = list((await session.execute(select(UserGenEdState.major_key))).all())
+
+    gened_rows = list(
+        (
+            await session.execute(
+                select(
+                    UserGenEdState.major_key,
+                    UserGenEdState.military_exempt,
+                    UserGenEdState.foundations_json,
+                    UserGenEdState.breadth_entries_json,
+                )
+            )
+        ).all()
+    )
     gened_users_cnt = len(gened_rows)
     gened_catalog_cnt = (await session.execute(select(func.count(GenEdCatalogCourse.id)))).scalar_one() or 0
-    major_counts = Counter((r.major_key or "").strip().upper() for r in gened_rows if (r.major_key or "").strip())
-    top_majors = [{"major": m, "count": int(c)} for m, c in major_counts.most_common(6)]
+    major_counts: Counter = Counter()
+    gened_area_counts: Counter = Counter()
+    gened_status_counts: Counter = Counter()
+    gened_course_counts: Counter = Counter()
+    gened_course_meta: Dict[str, Tuple[str, str]] = {}
+    gened_breadth_total = 0
+    gened_foundations_users = 0
+    gened_military_exempt_cnt = 0
+
+    for r in gened_rows:
+        mk = (r.major_key or "").strip().upper()
+        if mk:
+            major_counts[mk] += 1
+        if r.military_exempt:
+            gened_military_exempt_cnt += 1
+        try:
+            fnd = json.loads(r.foundations_json or "{}")
+            if isinstance(fnd, dict) and any(str(v or "").strip() for v in fnd.values()):
+                gened_foundations_users += 1
+        except Exception:
+            pass
+        try:
+            entries = json.loads(r.breadth_entries_json or "[]")
+            if isinstance(entries, list):
+                gened_breadth_total += len(entries)
+                for ent in entries:
+                    if not isinstance(ent, dict):
+                        continue
+                    area = str(ent.get("assigned_area") or "").strip().upper()
+                    if area in ("AH", "SS", "QS"):
+                        gened_area_counts[area] += 1
+                    st = str(ent.get("status") or "planned").strip().lower()
+                    if st in ("completed", "in_progress", "planned"):
+                        gened_status_counts[st] += 1
+                    ccode = str(ent.get("course_code") or "").strip().upper()
+                    ctitle = str(ent.get("course_title") or "").strip()
+                    if ccode:
+                        gened_course_counts[ccode] += 1
+                        if ccode not in gened_course_meta:
+                            gened_course_meta[ccode] = (ctitle, area or "—")
+        except Exception:
+            pass
+
+    top_majors = [{"major": m, "count": int(c)} for m, c in major_counts.most_common(8)]
+    gened_top_courses = [
+        {
+            "code": code,
+            "title": gened_course_meta.get(code, ("", "—"))[0],
+            "area": gened_course_meta.get(code, ("", "—"))[1],
+            "count": int(cnt),
+        }
+        for code, cnt in gened_course_counts.most_common(8)
+    ]
 
     # Telegram Groups
     tg_group_rows = list(
@@ -3662,18 +3846,56 @@ async def get_full_admin_stata_payload(
                 },
                 "scheduler": {
                     "users_with_schedule": sched_users_cnt,
+                    "active_builders": len(sched_active_builders_set),
+                    "multi_plan_users": len(sched_multi_plan_users_set),
                     "total_plans": sched_plans_total,
+                    "total_course_picks": sched_total_course_picks,
+                    "avg_courses_per_plan": sched_avg_courses_per_plan,
+                    "custom_blocks_total": sched_custom_blocks_total,
+                    "users_with_custom_blocks": len(sched_custom_users_set),
+                    "top_scheduled_courses": top_sched_courses,
                     "sonis_courses": int(courses_cnt),
                     "sonis_with_seats": int(courses_with_seats),
                     "active_semester": active_sem_label or "",
+                    "active_sem_sections": active_sem_sections,
+                    "full_sections": full_sections_cnt,
+                    "open_sections": open_sections_cnt,
+                    "total_waitlisted": total_waitlisted,
+                    "avg_fill_rate_pct": avg_fill_rate_pct,
+                    "visits_total": int(ev_breakdown.get("click_scheduler", 0)),
+                    "visits_24h": int(ev_breakdown_24h.get("click_scheduler", 0)),
                 },
                 "trackers": {
-                    "gpa_courses_total": int(gpa_courses_total),
-                    "gpa_unique_users": int(gpa_unique_users),
+                    "gpa_courses_total": gpa_courses_total,
+                    "gpa_unique_users": gpa_unique_users,
+                    "gpa_avg_courses_per_user": gpa_avg_courses_per_user,
+                    "gpa_ai_parsed_courses": gpa_ai_parsed_courses,
+                    "gpa_manual_courses": gpa_manual_courses,
+                    "gpa_courses_30d": gpa_courses_30d,
+                    "gpa_avg_target_percent": gpa_avg_target,
+                    "gpa_assignments_total": gpa_assignments_total,
+                    "gpa_assignments_graded": gpa_assignments_graded,
                     "gpa_cached_syllabuses": int(gpa_cached_syl),
                     "gened_users": gened_users_cnt,
+                    "gened_users_with_major": sum(major_counts.values()),
+                    "gened_foundations_users": gened_foundations_users,
+                    "gened_military_exempt": gened_military_exempt_cnt,
+                    "gened_breadth_total": gened_breadth_total,
+                    "gened_by_area": {
+                        "AH": int(gened_area_counts.get("AH", 0)),
+                        "SS": int(gened_area_counts.get("SS", 0)),
+                        "QS": int(gened_area_counts.get("QS", 0)),
+                    },
+                    "gened_by_status": {
+                        "completed": int(gened_status_counts.get("completed", 0)),
+                        "in_progress": int(gened_status_counts.get("in_progress", 0)),
+                        "planned": int(gened_status_counts.get("planned", 0)),
+                    },
                     "gened_catalog_courses": int(gened_catalog_cnt),
                     "top_majors": top_majors,
+                    "gened_top_courses": gened_top_courses,
+                    "visits_total": int(ev_breakdown.get("click_gpa_tracker", 0)),
+                    "visits_24h": int(ev_breakdown_24h.get("click_gpa_tracker", 0)),
                 },
                 "have_need": {
                     "total": hn_total,
