@@ -1672,6 +1672,73 @@ class CourseSyllabus(Base):
         return f"<CourseSyllabus id={self.id} code={self.course_code!r} name={self.course_name!r}>"
 
 
+class SyllabusRequest(Base):
+    """Community syllabus request with upvote merging and automated fulfillment tracking."""
+    __tablename__ = "syllabus_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    web_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("web_users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    guest_token_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    course_code: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    subject_prefix: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    course_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    instructor: Mapped[Optional[str]] = mapped_column(String(160), nullable=True, index=True)
+    term_label: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    notes: Mapped[Optional[str]] = mapped_column(String(280), nullable=True)
+    dedup_key: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
+    upvote_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False, server_default=text("1"))
+    status: Mapped[str] = mapped_column(
+        String(16), default="open", nullable=False, server_default=text("'open'"), index=True
+    )
+    fulfilled_syllabus_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("course_syllabuses.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    fulfilled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    requester = relationship("WebUser", foreign_keys=[web_user_id])
+    fulfilled_syllabus = relationship("CourseSyllabus", foreign_keys=[fulfilled_syllabus_id])
+    upvotes = relationship("SyllabusRequestUpvote", back_populates="request", cascade="all, delete-orphan")
+
+    __table_args__ = (
+        Index("ix_syllabus_requests_status_upvotes", "status", "upvote_count"),
+    )
+
+    def __repr__(self) -> str:
+        return f"<SyllabusRequest id={self.id} code={self.course_code!r} status={self.status!r}>"
+
+
+class SyllabusRequestUpvote(Base):
+    """Tracks unique '+1 Need This' upvotes on a syllabus request (signed-in user or guest voter)."""
+    __tablename__ = "syllabus_request_upvotes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("syllabus_requests.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    web_user_id: Mapped[Optional[int]] = mapped_column(
+        Integer, ForeignKey("web_users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    voter_key: Mapped[str] = mapped_column(String(80), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    request = relationship("SyllabusRequest", back_populates="upvotes")
+
+    __table_args__ = (
+        UniqueConstraint("request_id", "voter_key", name="uq_syllabus_req_upvote_voter"),
+    )
+
+
+
 
 
 

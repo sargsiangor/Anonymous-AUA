@@ -7,7 +7,7 @@ import hmac
 import json
 import re
 import secrets
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +54,8 @@ from app.database.models import (
     SpamChatReaction,
     SpamChatRead,
     SyllabusCache,
+    SyllabusRequest,
+    SyllabusRequestUpvote,
     TelegramGroup,
     User,
     UserCourse,
@@ -5379,3 +5381,412 @@ async def increment_syllabus_download_count(session: AsyncSession, syllabus_id: 
         .values(download_count=CourseSyllabus.download_count + 1)
     )
     await session.commit()
+
+
+# ==============================================================================
+# Syllabus Requests & Crowdsourced Fulfillment CRUD
+# ==============================================================================
+
+async def get_syllabus_request_catalog(session: AsyncSession) -> Dict[str, Any]:
+    """Return deduplicated AUA courses, instructors, and semesters for request autocomplete."""
+    from app.services.syllabus_library import normalize_course_code, normalize_term_label
+
+    # 1. Courses from Sonis `courses` + `gened_catalog_courses` + existing `course_syllabuses`
+    courses_map: Dict[str, str] = {}
+    sonis_rows = (
+        await session.execute(select(Course.course_code, Course.course_title).distinct())
+    ).all()
+    for code, title in sonis_rows:
+        nc = normalize_course_code(code)
+        if nc and nc not in courses_map:
+            courses_map[nc] = (title or "").strip()
+
+    gened_rows = (
+        await session.execute(select(GenEdCatalogCourse.course_code, GenEdCatalogCourse.course_title))
+    ).all()
+    for code, title in gened_rows:
+        nc = normalize_course_code(code)
+        if nc and nc not in courses_map:
+            courses_map[nc] = (title or "").strip()
+
+    syl_course_rows = (
+        await session.execute(select(CourseSyllabus.course_code, CourseSyllabus.course_name).distinct())
+    ).all()
+    for code, title in syl_course_rows:
+        nc = normalize_course_code(code)
+        if nc and nc not in courses_map:
+            courses_map[nc] = (title or "").strip()
+
+    courses_list = [
+        {"code": c, "title": t}
+        for c, t in sorted(courses_map.items(), key=lambda x: x[0])
+    ]
+
+    # 2. Instructors from `jenza_professors` + `courses.instructor` + `course_syllabuses.instructor`
+    instructors_map: Dict[str, str] = {}
+    for src_stmt in (
+        select(JenzaProfessor.name),
+        select(Course.instructor).where(Course.instructor.is_not(None), Course.instructor != "").distinct(),
+        select(CourseSyllabus.instructor).where(CourseSyllabus.instructor.is_not(None), CourseSyllabus.instructor != "").distinct(),
+    ):
+        for raw_name in (await session.execute(src_stmt)).scalars().all():
+            clean = re.sub(r"\s+", " ", str(raw_name or "").strip())
+            if len(clean) < 2 or clean.lower() in ("tba", "tbd", "staff", "unknown", "n/a"):
+                continue
+            key = clean.lower()
+            if key not in instructors_map:
+                instructors_map[key] = clean
+
+    instructors_list = sorted(instructors_map.values(), key=lambda s: s.lower())
+
+    # 3. Semesters from `courses.semester_label` + `course_syllabuses.term_label` + standard recent terms
+    sem_set = {"Spring 2027", "Fall 2026", "Spring 2026", "Fall 2025", "Spring 2025"}
+    for src_stmt in (
+        select(Course.semester_label).distinct(),
+        select(CourseSyllabus.term_label).where(CourseSyllabus.term_label.is_not(None), CourseSyllabus.term_label != "").distinct(),
+    ):
+        for raw_sem in (await session.execute(src_stmt)).scalars().all():
+            norm = normalize_term_label(raw_sem)
+            if norm:
+                sem_set.add(norm)
+
+    def _sem_key(label: str) -> Tuple[int, int, str]:
+        m_yr = re.search(r"(20\d{2})", label)
+        yr = int(m_yr.group(1)) if m_yr else 0
+        low = label.lower()
+        season = 3 if "fall" in low else (2 if "summer" in low else (1 if "spring" in low else 0))
+        return (-yr, -season, low)
+
+    semesters_list = sorted(sem_set, key=_sem_key)
+    return {
+        "courses": courses_list,
+        "instructors": instructors_list,
+        "semesters": semesters_list,
+    }
+
+
+async def find_matching_library_syllabus_for_request(
+    session: AsyncSession,
+    *,
+    course_code: str,
+    instructor: Optional[str] = None,
+    term_label: Optional[str] = None,
+) -> Optional[CourseSyllabus]:
+    """Check if an already-uploaded syllabus in `course_syllabuses` already satisfies the request."""
+    from app.services.syllabus_library import (
+        instructors_match,
+        normalize_course_code,
+        terms_match,
+    )
+
+    norm_code = normalize_course_code(course_code)
+    if not norm_code:
+        return None
+    compact_code = norm_code.replace(" ", "").upper()
+    stmt = (
+        select(CourseSyllabus)
+        .options(selectinload(CourseSyllabus.author))
+        .where(func.upper(func.replace(CourseSyllabus.course_code, " ", "")) == compact_code)
+        .order_by(CourseSyllabus.created_at.desc())
+    )
+    candidates = list((await session.execute(stmt)).scalars().all())
+    for cand in candidates:
+        if not instructors_match(instructor, cand.instructor):
+            continue
+        if not terms_match(term_label, cand.term_label):
+            continue
+        return cand
+    return None
+
+
+async def get_syllabus_request_by_id(
+    session: AsyncSession,
+    request_id: int,
+) -> Optional[SyllabusRequest]:
+    stmt = (
+        select(SyllabusRequest)
+        .options(
+            selectinload(SyllabusRequest.requester),
+            selectinload(SyllabusRequest.fulfilled_syllabus).selectinload(CourseSyllabus.author),
+        )
+        .where(SyllabusRequest.id == request_id)
+        .limit(1)
+    )
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def create_or_upvote_syllabus_request(
+    session: AsyncSession,
+    *,
+    web_user_id: Optional[int],
+    guest_token_hash: Optional[str],
+    voter_key: str,
+    course_code: str,
+    subject_prefix: str,
+    course_name: Optional[str],
+    instructor: Optional[str],
+    term_label: Optional[str],
+    notes: Optional[str],
+    dedup_key: str,
+) -> Tuple[SyllabusRequest, bool]:
+    """Create a new open syllabus request or merge/upvote an existing matching open request.
+
+    Returns (request_row, was_merged_existing).
+    """
+    existing_stmt = (
+        select(SyllabusRequest)
+        .options(
+            selectinload(SyllabusRequest.requester),
+            selectinload(SyllabusRequest.fulfilled_syllabus).selectinload(CourseSyllabus.author),
+        )
+        .where(SyllabusRequest.status == "open", SyllabusRequest.dedup_key == dedup_key)
+        .limit(1)
+    )
+    existing = (await session.execute(existing_stmt)).scalar_one_or_none()
+    if existing is not None:
+        # Add upvote if this voter hasn't already upvoted
+        uv_stmt = select(SyllabusRequestUpvote).where(
+            SyllabusRequestUpvote.request_id == existing.id,
+            SyllabusRequestUpvote.voter_key == voter_key,
+        )
+        if (await session.execute(uv_stmt)).scalar_one_or_none() is None:
+            session.add(
+                SyllabusRequestUpvote(
+                    request_id=existing.id,
+                    web_user_id=web_user_id,
+                    voter_key=voter_key,
+                )
+            )
+            existing.upvote_count = int(existing.upvote_count or 1) + 1
+            existing.updated_at = datetime.now(timezone.utc)
+            await session.commit()
+        return await get_syllabus_request_by_id(session, existing.id) or existing, True
+
+    row = SyllabusRequest(
+        web_user_id=web_user_id,
+        guest_token_hash=guest_token_hash,
+        course_code=course_code[:32],
+        subject_prefix=subject_prefix[:16],
+        course_name=course_name[:200] if course_name else None,
+        instructor=instructor[:160] if instructor else None,
+        term_label=term_label[:64] if term_label else None,
+        notes=notes[:280] if notes else None,
+        dedup_key=dedup_key[:256],
+        upvote_count=1,
+        status="open",
+    )
+    session.add(row)
+    await session.flush()
+    session.add(
+        SyllabusRequestUpvote(
+            request_id=row.id,
+            web_user_id=web_user_id,
+            voter_key=voter_key,
+        )
+    )
+    await session.commit()
+    return await get_syllabus_request_by_id(session, row.id) or row, False
+
+
+async def toggle_syllabus_request_upvote(
+    session: AsyncSession,
+    *,
+    request_id: int,
+    web_user_id: Optional[int],
+    voter_key: str,
+) -> Tuple[Optional[SyllabusRequest], bool]:
+    """Toggle '+1 Need This' upvote on an open syllabus request. Returns (row, has_upvoted)."""
+    row = await get_syllabus_request_by_id(session, request_id)
+    if not row or row.status != "open":
+        return None, False
+
+    uv_stmt = select(SyllabusRequestUpvote).where(
+        SyllabusRequestUpvote.request_id == request_id,
+        SyllabusRequestUpvote.voter_key == voter_key,
+    )
+    existing_uv = (await session.execute(uv_stmt)).scalar_one_or_none()
+    if existing_uv is not None:
+        await session.delete(existing_uv)
+        row.upvote_count = max(1, int(row.upvote_count or 1) - 1)
+        has_upvoted = False
+    else:
+        session.add(
+            SyllabusRequestUpvote(
+                request_id=request_id,
+                web_user_id=web_user_id,
+                voter_key=voter_key,
+            )
+        )
+        row.upvote_count = int(row.upvote_count or 0) + 1
+        has_upvoted = True
+
+    row.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    return await get_syllabus_request_by_id(session, request_id) or row, has_upvoted
+
+
+async def list_syllabus_requests(
+    session: AsyncSession,
+    *,
+    status_filter: str = "open",
+    search_query: str = "",
+    sort_by: str = "most_needed",
+    voter_key: Optional[str] = None,
+    page: int = 1,
+    per_page: int = 16,
+) -> Tuple[List[SyllabusRequest], int, int, int, Set[int]]:
+    """Return (requests, total_matching, total_pages, total_open_count, upvoted_ids_for_voter)."""
+    total_open = int(
+        (
+            await session.execute(
+                select(func.count(SyllabusRequest.id)).where(SyllabusRequest.status == "open")
+            )
+        ).scalar_one()
+        or 0
+    )
+
+    filters = []
+    st_low = (status_filter or "open").strip().lower()
+    if st_low in ("open", "fulfilled"):
+        filters.append(SyllabusRequest.status == st_low)
+
+    q = (search_query or "").strip()
+    if q:
+        pat = f"%{q}%"
+        compact_pat = f"%{re.sub(r'\\s+', '', q)}%"
+        filters.append(
+            or_(
+                SyllabusRequest.course_code.ilike(pat),
+                func.replace(SyllabusRequest.course_code, " ", "").ilike(compact_pat),
+                SyllabusRequest.course_name.ilike(pat),
+                SyllabusRequest.instructor.ilike(pat),
+                SyllabusRequest.term_label.ilike(pat),
+                SyllabusRequest.notes.ilike(pat),
+            )
+        )
+
+    count_stmt = select(func.count(SyllabusRequest.id))
+    if filters:
+        count_stmt = count_stmt.where(*filters)
+    total = int((await session.execute(count_stmt)).scalar_one() or 0)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    safe_page = max(1, min(page, total_pages))
+
+    stmt = select(SyllabusRequest).options(
+        selectinload(SyllabusRequest.requester),
+        selectinload(SyllabusRequest.fulfilled_syllabus).selectinload(CourseSyllabus.author),
+    )
+    if filters:
+        stmt = stmt.where(*filters)
+
+    if st_low == "fulfilled":
+        stmt = stmt.order_by(SyllabusRequest.fulfilled_at.desc().nullslast(), SyllabusRequest.id.desc())
+    elif sort_by == "newest":
+        stmt = stmt.order_by(SyllabusRequest.created_at.desc(), SyllabusRequest.id.desc())
+    else:
+        stmt = stmt.order_by(SyllabusRequest.upvote_count.desc(), SyllabusRequest.created_at.desc())
+
+    stmt = stmt.offset((safe_page - 1) * per_page).limit(per_page)
+    rows = list((await session.execute(stmt)).scalars().all())
+
+    upvoted_ids: Set[int] = set()
+    if voter_key and rows:
+        req_ids = [r.id for r in rows]
+        uv_rows = (
+            await session.execute(
+                select(SyllabusRequestUpvote.request_id).where(
+                    SyllabusRequestUpvote.request_id.in_(req_ids),
+                    SyllabusRequestUpvote.voter_key == voter_key,
+                )
+            )
+        ).scalars().all()
+        upvoted_ids = {int(rid) for rid in uv_rows}
+
+    return rows, total, total_pages, total_open, upvoted_ids
+
+
+async def delete_syllabus_request(
+    session: AsyncSession,
+    *,
+    request_id: int,
+    web_user_id: Optional[int] = None,
+    manage_token: Optional[str] = None,
+    is_admin: bool = False,
+) -> bool:
+    from app.services.have_need_engine import hash_guest_manage_token
+
+    row = await get_syllabus_request_by_id(session, request_id)
+    if not row:
+        return False
+
+    authorized = bool(is_admin)
+    if not authorized and web_user_id is not None and row.web_user_id == web_user_id:
+        authorized = True
+    if not authorized and manage_token and row.guest_token_hash:
+        if hmac.compare_digest(row.guest_token_hash, hash_guest_manage_token(manage_token)):
+            authorized = True
+    if not authorized:
+        return False
+
+    await session.delete(row)
+    await session.commit()
+    return True
+
+
+async def find_and_fulfill_matching_requests(
+    session: AsyncSession,
+    *,
+    syllabus: CourseSyllabus,
+    uploader_user_id: Optional[int] = None,
+    target_request_id: Optional[int] = None,
+) -> Tuple[List[SyllabusRequest], List[int]]:
+    """Mark all open syllabus requests satisfied by `syllabus` as fulfilled and collect signed-in user IDs to notify."""
+    from app.services.syllabus_library import verify_syllabus_matches_request
+
+    compact_code = (syllabus.course_code or "").replace(" ", "").upper()
+    if not compact_code:
+        return [], []
+
+    stmt = (
+        select(SyllabusRequest)
+        .options(selectinload(SyllabusRequest.upvotes))
+        .where(
+            SyllabusRequest.status == "open",
+            func.upper(func.replace(SyllabusRequest.course_code, " ", "")) == compact_code,
+        )
+    )
+    open_candidates = list((await session.execute(stmt)).scalars().all())
+    if not open_candidates:
+        return [], []
+
+    now = datetime.now(timezone.utc)
+    fulfilled: List[SyllabusRequest] = []
+    notify_user_ids: Set[int] = set()
+
+    for req in open_candidates:
+        matches, _ = verify_syllabus_matches_request(
+            req_course_code=req.course_code,
+            req_instructor=req.instructor,
+            req_term_label=req.term_label,
+            ext_course_code=syllabus.course_code,
+            ext_instructor=syllabus.instructor,
+            ext_term_label=syllabus.term_label,
+        )
+        if not matches:
+            continue
+        req.status = "fulfilled"
+        req.fulfilled_syllabus_id = syllabus.id
+        req.fulfilled_at = now
+        req.updated_at = now
+        fulfilled.append(req)
+
+        if req.web_user_id and req.web_user_id != uploader_user_id:
+            notify_user_ids.add(int(req.web_user_id))
+        for uv in (req.upvotes or []):
+            if uv.web_user_id and uv.web_user_id != uploader_user_id:
+                notify_user_ids.add(int(uv.web_user_id))
+
+    if fulfilled:
+        await session.commit()
+
+    return fulfilled, sorted(notify_user_ids)

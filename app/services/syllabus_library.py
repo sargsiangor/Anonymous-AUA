@@ -739,6 +739,7 @@ def stage_scanned_syllabus(
     content_sha256: Optional[str],
     owner_key: str,
     turnstile_verified: bool,
+    extracted_meta: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Persist validated file to temporary staging and return a single-use scan_token."""
     cleanup_expired_staged_syllabuses()
@@ -756,6 +757,7 @@ def stage_scanned_syllabus(
         "content_sha256": content_sha256,
         "owner_key": owner_key,
         "turnstile_verified": bool(turnstile_verified),
+        "extracted_meta": dict(extracted_meta or {}),
         "created_mono": time.monotonic(),
     }
     return scan_token
@@ -802,3 +804,175 @@ def delete_stored_syllabus_file(stored_filename: str) -> None:
             target.unlink(missing_ok=True)
     except Exception as exc:
         logger.warning("Could not delete syllabus file %s: %s", safe_base, exc)
+
+
+# ==============================================================================
+# Zero-Token Deterministic Request Matching & Verification Helpers
+# ==============================================================================
+
+_INSTRUCTOR_TITLE_RE = re.compile(
+    r"\b(?:dr|prof|professor|lecturer|instructor|mr|mrs|ms|phd|ph\.d|assoc|asst|adjunct)\b\.?",
+    re.IGNORECASE,
+)
+
+
+def _normalize_armenian_token(tok: str) -> str:
+    """Normalize minor Armenian transliteration variants (e.g. -ian/-yan, ph/f)."""
+    t = tok.lower().strip()
+    if len(t) >= 5 and t.endswith("ian"):
+        t = t[:-3] + "yan"
+    return t
+
+
+def normalize_instructor_tokens(name: Optional[str]) -> List[str]:
+    """Return cleaned, title-stripped lowercase name tokens for fuzzy instructor matching."""
+    if not name:
+        return []
+    cleaned = unicodedata.normalize("NFKC", str(name))
+    cleaned = _INSTRUCTOR_TITLE_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[^a-zA-Z\u0531-\u058f]+", " ", cleaned).strip().lower()
+    raw_tokens = [_normalize_armenian_token(t) for t in cleaned.split() if t]
+    return [t for t in raw_tokens if len(t) >= 1]
+
+
+def normalize_instructor_for_key(name: Optional[str]) -> str:
+    tokens = normalize_instructor_tokens(name)
+    return " ".join(tokens)
+
+
+def instructors_match(requested: Optional[str], candidate: Optional[str]) -> bool:
+    """Return True if candidate instructor matches requested instructor (handles titles, initials, -ian/-yan)."""
+    req_tokens = normalize_instructor_tokens(requested)
+    if not req_tokens:
+        return True  # Any Instructor requested
+
+    cand_tokens = normalize_instructor_tokens(candidate)
+    if not cand_tokens:
+        return False
+
+    if req_tokens == cand_tokens:
+        return True
+
+    req_set = set(req_tokens)
+    cand_set = set(cand_tokens)
+
+    # All non-initial tokens of the shorter side appear in the other side
+    req_words = [t for t in req_tokens if len(t) >= 2]
+    cand_words = [t for t in cand_tokens if len(t) >= 2]
+    if not req_words or not cand_words:
+        return bool(req_set & cand_set)
+
+    # Check surname / shared word overlap
+    shared_words = set(req_words) & set(cand_words)
+    if not shared_words:
+        # Allow 1-char edit distance on surnames (>= 5 chars) for minor typos (e.g. Sargsyan vs Sarkisyan? check prefix/dist)
+        def _close(a: str, b: str) -> bool:
+            if a == b:
+                return True
+            if len(a) < 5 or len(b) < 5 or abs(len(a) - len(b)) > 1:
+                return False
+            # Simple Levenshtein <= 1 check
+            if len(a) == len(b):
+                return sum(1 for x, y in zip(a, b) if x != y) <= 1
+            shorter, longer = (a, b) if len(a) < len(b) else (b, a)
+            i = j = diffs = 0
+            while i < len(shorter) and j < len(longer):
+                if shorter[i] == longer[j]:
+                    i += 1
+                    j += 1
+                else:
+                    diffs += 1
+                    j += 1
+                    if diffs > 1:
+                        return False
+            return True
+
+        matched_pairs = [
+            (rw, cw) for rw in req_words for cw in cand_words if _close(rw, cw)
+        ]
+        if not matched_pairs:
+            return False
+        shared_words = {rw for rw, _ in matched_pairs}
+
+    # If requester gave only a surname (1 word), surname match is sufficient
+    if len(req_words) == 1:
+        return True
+
+    # If candidate gave only a surname (1 word), surname match is sufficient
+    if len(cand_words) == 1:
+        return True
+
+    # Both have >=2 words (e.g. first + last): require all words match OR surname matches + first initial matches
+    if len(shared_words) >= min(len(req_words), len(cand_words)):
+        return True
+
+    # Check initial match (e.g., "A. Sargsyan" vs "Arpi Sargsyan")
+    req_non_shared = [t for t in req_tokens if t not in shared_words]
+    cand_non_shared = [t for t in cand_tokens if t not in shared_words]
+    for rt in req_non_shared:
+        for ct in cand_non_shared:
+            if rt[0] == ct[0] and (len(rt) == 1 or len(ct) == 1 or rt[:3] == ct[:3]):
+                return True
+    return False
+
+
+def terms_match(requested: Optional[str], candidate: Optional[str]) -> bool:
+    """Return True if candidate semester/date matches requested semester (empty = Any Semester)."""
+    req_norm = normalize_term_label(requested)
+    if not req_norm:
+        return True
+    cand_norm = normalize_term_label(candidate)
+    if not cand_norm:
+        return False
+    rl = req_norm.lower()
+    cl = cand_norm.lower()
+    if rl == cl:
+        return True
+    # Allow year-only request like "2026" matching "Fall 2026"
+    if re.fullmatch(r"20\d{2}", rl) and rl in cl:
+        return True
+    return False
+
+
+def build_request_dedup_key(
+    course_code: str,
+    instructor: Optional[str] = None,
+    term_label: Optional[str] = None,
+) -> str:
+    """Build deterministic dedup key so identical open requests merge into a single upvoted card."""
+    code = normalize_course_code(course_code).upper()
+    inst = normalize_instructor_for_key(instructor)
+    term = (normalize_term_label(term_label) or "").lower()
+    return f"{code}|{inst}|{term}"[:256]
+
+
+def verify_syllabus_matches_request(
+    *,
+    req_course_code: str,
+    req_instructor: Optional[str],
+    req_term_label: Optional[str],
+    ext_course_code: Optional[str],
+    ext_instructor: Optional[str],
+    ext_term_label: Optional[str],
+) -> Tuple[bool, List[str]]:
+    """Verify (at 0 extra AI token cost) whether an AI-scanned syllabus satisfies a specific request."""
+    mismatches: List[str] = []
+
+    req_code = normalize_course_code(req_course_code)
+    ext_code = normalize_course_code(ext_course_code)
+    if not ext_code:
+        mismatches.append(f"Course code could not be detected in the uploaded syllabus (expected {req_code}).")
+    elif req_code.replace(" ", "") != ext_code.replace(" ", ""):
+        mismatches.append(f"Course code mismatch: uploaded syllabus is {ext_code}, requested {req_code}.")
+
+    req_inst_clean = (req_instructor or "").strip()
+    if req_inst_clean and not instructors_match(req_inst_clean, ext_instructor):
+        found_inst = (ext_instructor or "").strip() or "not listed"
+        mismatches.append(f"Instructor mismatch: uploaded syllabus lists {found_inst}, requested {req_inst_clean}.")
+
+    req_term_clean = normalize_term_label(req_term_label)
+    if req_term_clean and not terms_match(req_term_clean, ext_term_label):
+        found_term = normalize_term_label(ext_term_label) or "not listed"
+        mismatches.append(f"Semester mismatch: uploaded syllabus is {found_term}, requested {req_term_clean}.")
+
+    return len(mismatches) == 0, mismatches

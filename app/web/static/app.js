@@ -730,6 +730,7 @@ function switchView(viewName, pushHistory = true) {
   closeGroupModal();
   if (typeof closeSyllabusDetailModal === "function") closeSyllabusDetailModal();
   if (typeof closeSyllabusUploadModal === "function") closeSyllabusUploadModal();
+  if (typeof closeSyllabusRequestModal === "function") closeSyllabusRequestModal();
   if (typeof closeEmojiPicker === "function") closeEmojiPicker();
   if (typeof closeProfileMenu === "function") closeProfileMenu();
   if (typeof closeGenEdLiveFinder === "function") closeGenEdLiveFinder();
@@ -1623,6 +1624,14 @@ async function markAllNotificationsAsRead() {
 }
 
 function _navigateToNotificationTarget(targetType, targetId, extraData = {}) {
+  if (targetType === "syllabus") {
+    switchView("syllabuses");
+    const sylId = Number(extraData?.syllabus_id || targetId || 0);
+    if (sylId && typeof openSyllabusDetailModal === "function") {
+      setTimeout(() => openSyllabusDetailModal(sylId), 260);
+    }
+    return;
+  }
   if (targetType === "chat_message") {
     switchView("spam-chat");
     setTimeout(() => {

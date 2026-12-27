@@ -11,9 +11,9 @@ import zipfile
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 from pypdf import PdfWriter
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
-from app.database.models import CourseSyllabus, WebUser
+from app.database.models import CourseSyllabus, SyllabusRequest, UserNotification, WebUser
 from app.database.session import engine, get_db_session, init_db
 from app.services.syllabus_library import (
     SYLLABUS_LIBRARY_DIR,
@@ -23,9 +23,12 @@ from app.services.syllabus_library import (
     compute_content_sha256,
     extract_library_document_text,
     extract_subject_prefix,
+    instructors_match,
     normalize_course_code,
     normalize_term_label,
+    terms_match,
     validate_library_file,
+    verify_syllabus_matches_request,
 )
 from app.web.server import create_jwt_token, create_web_app
 
@@ -125,6 +128,38 @@ class TestSyllabusLibraryUnit(unittest.TestCase):
         self.assertTrue(ok_pdf)
         self.assertEqual(mime_pdf, "application/pdf")
 
+    def test_zero_token_request_matcher(self) -> None:
+        self.assertTrue(instructors_match(None, "Anyone"))
+        self.assertTrue(instructors_match("Arpi Sargsyan", "Dr. A. Sargsian"))
+        self.assertTrue(instructors_match("Sargsyan", "Prof. Arpi Sargsyan"))
+        self.assertFalse(instructors_match("Arpi Sargsyan", "Gayane Tonoyan"))
+        self.assertFalse(instructors_match("Arpi Sargsyan", None))
+
+        self.assertTrue(terms_match(None, "Fall 2026"))
+        self.assertTrue(terms_match("fall2026", "Fall 2026"))
+        self.assertFalse(terms_match("Spring 2027", "Fall 2026"))
+
+        ok, reasons = verify_syllabus_matches_request(
+            req_course_code="CS 211",
+            req_instructor="Arpi Sargsyan",
+            req_term_label="Fall 2026",
+            ext_course_code="CS211",
+            ext_instructor="Prof. A. Sargsian",
+            ext_term_label="Fall 2026",
+        )
+        self.assertTrue(ok, reasons)
+
+        ok_bad, reasons_bad = verify_syllabus_matches_request(
+            req_course_code="CS 211",
+            req_instructor="Arpi Sargsyan",
+            req_term_label="Fall 2026",
+            ext_course_code="CS 107",
+            ext_instructor="Gayane Tonoyan",
+            ext_term_label="Spring 2027",
+        )
+        self.assertFalse(ok_bad)
+        self.assertEqual(len(reasons_bad), 3)
+
 
 class TestSyllabusesAPI(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -132,8 +167,10 @@ class TestSyllabusesAPI(unittest.IsolatedAsyncioTestCase):
         await init_db()
         self._tag = secrets.token_hex(4)
         self.created_syllabus_ids: list[int] = []
+        self.created_request_ids: list[int] = []
         self.stored_files: list[str] = []
         self.user_id = None
+        self.user2_id = None
 
         async with get_db_session() as session:
             u = WebUser(
@@ -141,19 +178,31 @@ class TestSyllabusesAPI(unittest.IsolatedAsyncioTestCase):
                 email=f"syl_test_{self._tag}@edu.aua.am",
                 password_hash="hashed",
             )
-            session.add(u)
+            u2 = WebUser(
+                name=f"Syl Uploader {self._tag}",
+                email=f"syl_up_{self._tag}@edu.aua.am",
+                password_hash="hashed",
+            )
+            session.add_all([u, u2])
             await session.flush()
             self.user_id = u.id
+            self.user2_id = u2.id
             await session.commit()
 
     async def asyncTearDown(self) -> None:
         async with get_db_session() as session:
+            if self.created_request_ids:
+                await session.execute(
+                    delete(SyllabusRequest).where(SyllabusRequest.id.in_(self.created_request_ids))
+                )
             if self.created_syllabus_ids:
                 await session.execute(
                     delete(CourseSyllabus).where(CourseSyllabus.id.in_(self.created_syllabus_ids))
                 )
-            if self.user_id:
-                await session.execute(delete(WebUser).where(WebUser.id == self.user_id))
+            uids = [u for u in (self.user_id, self.user2_id) if u]
+            if uids:
+                await session.execute(delete(UserNotification).where(UserNotification.recipient_id.in_(uids)))
+                await session.execute(delete(WebUser).where(WebUser.id.in_(uids)))
             await session.commit()
         for fn in self.stored_files:
             try:
@@ -162,8 +211,8 @@ class TestSyllabusesAPI(unittest.IsolatedAsyncioTestCase):
                 pass
         await engine.dispose()
 
-    def _auth_hdr(self) -> dict:
-        return {"Authorization": f"Bearer {create_jwt_token(self.user_id, token_version=1)}"}
+    def _auth_hdr(self, uid: int | None = None) -> dict:
+        return {"Authorization": f"Bearer {create_jwt_token(uid or self.user_id, token_version=1)}"}
 
     async def test_full_upload_duplicate_detection_download_preview_edit_delete(self) -> None:
         app = create_web_app()
@@ -406,6 +455,176 @@ class TestSyllabusesAPI(unittest.IsolatedAsyncioTestCase):
                 # Cleanup via signed-in owner delete
                 r_del = await client.delete(f"/api/syllabuses/{syl['id']}", headers=self._auth_hdr())
                 self.assertEqual(r_del.status, 200)
+
+    async def test_syllabus_requests_merge_mismatch_fulfill_and_notify(self) -> None:
+        app = create_web_app()
+        req_code = f"EC {int(self._tag[:3], 16) % 500 + 300}"
+        wrong_code = f"CS {int(self._tag[:3], 16) % 500 + 301}"
+        docx_wrong = _make_docx_bytes(
+            [f"{wrong_code}: Wrong Course {self._tag}", "Instructor: Other Prof", "Term: Spring 2027", "Grading: Final 100%"]
+        )
+        docx_match = _make_docx_bytes(
+            [f"{req_code}: Econometrics {self._tag}", "Instructor: Dr. M. Petrosian", "Term: Fall 2026", "Grading: Midterm 40%, Final 60%"]
+        )
+
+        mock_wrong = AsyncMock(
+            return_value={
+                "is_valid_syllabus": True,
+                "rejection_reason": None,
+                "course_code": wrong_code,
+                "course_name": f"Wrong Course {self._tag}",
+                "instructor": "Other Prof",
+                "term_label": "Spring 2027",
+                "summary": "Unrelated course.",
+                "highlights": ["Final 100%"],
+                "ai_used": True,
+            }
+        )
+        mock_match = AsyncMock(
+            return_value={
+                "is_valid_syllabus": True,
+                "rejection_reason": None,
+                "course_code": req_code,
+                "course_name": f"Econometrics {self._tag}",
+                "instructor": "Dr. M. Petrosian",
+                "term_label": "Fall 2026",
+                "summary": "Applied econometrics syllabus.",
+                "highlights": ["Midterm 40%, Final 60%"],
+                "ai_used": True,
+            }
+        )
+
+        with patch("app.web.server._require_turnstile_if_enabled", new=AsyncMock(return_value=None)):
+            async with TestClient(TestServer(app)) as client:
+                # 1. Request catalog returns courses, instructors, semesters
+                r_cat = await client.get("/api/syllabuses/request-catalog")
+                self.assertEqual(r_cat.status, 200)
+                cat = await r_cat.json()
+                self.assertIn("courses", cat)
+                self.assertIn("instructors", cat)
+                self.assertIn("semesters", cat)
+
+                # 2. Signed-in user1 creates request
+                r_req1 = await client.post(
+                    "/api/syllabuses/requests",
+                    headers=self._auth_hdr(self.user_id),
+                    json={
+                        "course_code": req_code,
+                        "course_name": f"Econometrics {self._tag}",
+                        "instructor": "Mariam Petrosyan",
+                        "term_label": "Fall 2026",
+                        "notes": "Need grading breakdown",
+                    },
+                )
+                self.assertEqual(r_req1.status, 200, await r_req1.text())
+                d_req1 = await r_req1.json()
+                self.assertFalse(d_req1["merged"])
+                req_id = d_req1["request"]["id"]
+                self.created_request_ids.append(req_id)
+
+                # 3. Guest submits identical request -> merges & increments upvote_count to 2!
+                r_req2 = await client.post(
+                    "/api/syllabuses/requests",
+                    headers={"X-Guest-Voter-Id": f"guest_voter_{self._tag}_abc123"},
+                    json={
+                        "course_code": req_code.replace(" ", ""),
+                        "instructor": "Mariam Petrosian",
+                        "term_label": "fall2026",
+                    },
+                )
+                self.assertEqual(r_req2.status, 200, await r_req2.text())
+                d_req2 = await r_req2.json()
+                self.assertTrue(d_req2["merged"])
+                self.assertEqual(d_req2["request"]["id"], req_id)
+                self.assertEqual(d_req2["request"]["upvote_count"], 2)
+
+                # 4. Fulfilling with WRONG syllabus -> scan flags mismatch & explicit fulfill blocked (422)
+                with patch("app.web.server.scan_syllabus_with_ai", new=mock_wrong):
+                    fd_w = FormData()
+                    fd_w.add_field("file", docx_wrong, filename="wrong.docx")
+                    fd_w.add_field("request_id", str(req_id))
+                    r_sw = await client.post("/api/syllabuses/scan", headers=self._auth_hdr(self.user2_id), data=fd_w)
+                    self.assertEqual(r_sw.status, 200, await r_sw.text())
+                    sw_data = await r_sw.json()
+                    self.assertFalse(sw_data["request_match"]["matches"])
+                    self.assertGreaterEqual(len(sw_data["request_match"]["mismatches"]), 1)
+
+                    r_pub_w = await client.post(
+                        "/api/syllabuses",
+                        headers=self._auth_hdr(self.user2_id),
+                        json={
+                            "scan_token": sw_data["scan_token"],
+                            "fulfill_request_id": req_id,
+                            "course_code": req_code,  # Even if caller tries to spoof metadata, AI meta blocks it!
+                            "course_name": "Spoofed",
+                            "instructor": "Mariam Petrosyan",
+                            "term_label": "Fall 2026",
+                        },
+                    )
+                    self.assertEqual(r_pub_w.status, 422)
+
+                # 5. Fulfilling with MATCHING syllabus -> verified, fulfills request, notifies user1!
+                with patch("app.web.server.scan_syllabus_with_ai", new=mock_match):
+                    fd_m = FormData()
+                    fd_m.add_field("file", docx_match, filename="econ.docx")
+                    fd_m.add_field("request_id", str(req_id))
+                    r_sm = await client.post("/api/syllabuses/scan", headers=self._auth_hdr(self.user2_id), data=fd_m)
+                    self.assertEqual(r_sm.status, 200, await r_sm.text())
+                    sm_data = await r_sm.json()
+                    self.assertTrue(sm_data["request_match"]["matches"], sm_data["request_match"])
+
+                    r_pub_m = await client.post(
+                        "/api/syllabuses",
+                        headers=self._auth_hdr(self.user2_id),
+                        json={
+                            "scan_token": sm_data["scan_token"],
+                            "fulfill_request_id": req_id,
+                            "course_code": req_code,
+                            "course_name": f"Econometrics {self._tag}",
+                            "instructor": "Dr. M. Petrosian",
+                            "term_label": "Fall 2026",
+                            "summary": "Applied econometrics syllabus.",
+                            "highlights": ["Midterm 40%, Final 60%"],
+                        },
+                    )
+                    self.assertEqual(r_pub_m.status, 200, await r_pub_m.text())
+                    pub_m = await r_pub_m.json()
+                    syl_id = pub_m["syllabus"]["id"]
+                    self.created_syllabus_ids.append(syl_id)
+                    self.assertEqual(pub_m["fulfilled_requests_count"], 1)
+                    self.assertIn(req_id, pub_m["fulfilled_request_ids"])
+
+                # 6. Verify notification created for user1
+                async with get_db_session() as session:
+                    notif = (
+                        await session.execute(
+                            select(UserNotification).where(
+                                UserNotification.recipient_id == self.user_id,
+                                UserNotification.category == "syllabus_fulfilled",
+                                UserNotification.target_id == str(syl_id),
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    self.assertIsNotNone(notif)
+
+                # 7. Requesting again now returns 409 already_in_library pointing to the uploaded syllabus!
+                r_again = await client.post(
+                    "/api/syllabuses/requests",
+                    headers=self._auth_hdr(self.user_id),
+                    json={
+                        "course_code": req_code,
+                        "instructor": "Mariam Petrosyan",
+                        "term_label": "Fall 2026",
+                    },
+                )
+                self.assertEqual(r_again.status, 409)
+                d_again = await r_again.json()
+                self.assertTrue(d_again["already_in_library"])
+                self.assertEqual(d_again["existing_syllabus"]["id"], syl_id)
+
+                # Cleanup uploaded syllabus file via API
+                r_del_s = await client.delete(f"/api/syllabuses/{syl_id}", headers=self._auth_hdr(self.user2_id))
+                self.assertEqual(r_del_s.status, 200)
 
 
 if __name__ == "__main__":

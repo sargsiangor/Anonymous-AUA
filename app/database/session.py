@@ -719,6 +719,16 @@ async def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS ix_course_syllabuses_subject_code ON course_syllabuses (subject_prefix, course_code);"
             )
         )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_syllabus_requests_status_upvotes ON syllabus_requests (status, upvote_count);"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_syllabus_requests_dedup_key ON syllabus_requests (dedup_key);"
+            )
+        )
 
 
 

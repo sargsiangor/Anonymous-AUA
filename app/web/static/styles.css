@@ -14532,13 +14532,278 @@ html[data-theme="christmas"] .home-ai-card {
 }
 
 @media (max-width: 380px) {
-  #syllabusGuestTurnstileWrap .turnstile-slot {
+  #syllabusGuestTurnstileWrap .turnstile-slot,
+  #sylReqGuestTurnstileWrap .turnstile-slot {
     transform: scale(0.9);
     transform-origin: center;
   }
 
   .syllabus-detail-meta-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ==========================================================================
+   SYLLABUS REQUESTS SUB-TABS, CARDS, AUTOCOMPLETE & FULFILLMENT BANNERS
+   ========================================================================== */
+.syllabuses-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.syllabuses-subtabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+
+.syllabuses-subtabs .sched-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 15px;
+  font-size: 13.2px;
+}
+
+.syl-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-white);
+}
+
+.syl-tab-count-hot {
+  background: rgba(245, 158, 11, 0.25);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #FDE68A;
+}
+
+.syl-req-card {
+  cursor: default;
+}
+
+.syl-req-card:hover {
+  transform: translateY(-2px);
+}
+
+.syl-req-term-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: var(--text-ice);
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  white-space: nowrap;
+}
+
+[data-theme="christmas"] .syl-req-term-pill {
+  color: #FDE68A;
+  background: rgba(245, 196, 81, 0.12);
+  border-color: rgba(245, 196, 81, 0.34);
+}
+
+.syl-any-pill {
+  opacity: 0.78;
+}
+
+.syl-req-note {
+  margin: 8px 0 0;
+  font-size: 12.2px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  font-style: italic;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.syl-req-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.syl-upvote-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  font-size: 12.2px;
+  padding: 6px 10px;
+}
+
+.syl-upvote-btn.upvoted {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #FDE68A;
+}
+
+.syl-req-fulfill-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  text-align: center;
+  font-size: 12.4px;
+  padding: 6px 10px;
+}
+
+.syl-fulfilled-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #6EE7B7;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.syl-ac-wrap {
+  position: relative;
+}
+
+.syllabus-fulfill-banner {
+  margin-bottom: 14px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+
+[data-theme="christmas"] .syllabus-fulfill-banner {
+  background: rgba(245, 196, 81, 0.1);
+  border-color: rgba(245, 196, 81, 0.38);
+}
+
+.syl-fulfill-banner-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.syl-fulfill-pill {
+  font-size: 10.8px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-ice);
+}
+
+.syl-fulfill-banner-sub {
+  margin-top: 5px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.syllabus-alert-success {
+  margin-top: 0;
+  margin-bottom: 10px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.4);
+  color: #A7F3D0;
+  font-weight: 600;
+}
+
+.syllabus-mismatch-card {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.syl-mismatch-badge {
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.28);
+  color: #FECACA;
+}
+
+.syl-mismatch-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.8px;
+  line-height: 1.45;
+  color: #FEE2E2;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.syl-mismatch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+@media (max-width: 768px) {
+  .syllabuses-header-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .syllabuses-request-cta,
+  .syllabuses-upload-cta {
+    width: 100%;
+    min-height: 44px;
+    font-size: 13.6px;
+    justify-content: center;
+    padding: 8px 10px;
+  }
+
+  #sylReqSearchInput,
+  #syllabusRequestModal .input-glass,
+  #syllabusRequestModal .select-glass {
+    font-size: 16px;
+  }
+
+  .syl-req-card-actions {
+    flex-wrap: wrap;
+  }
+
+  .syl-upvote-btn,
+  .syl-req-fulfill-btn {
+    min-height: 40px;
+  }
+
+  .syl-mismatch-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .syl-mismatch-actions > button {
+    width: 100%;
+    min-height: 42px;
+    justify-content: center;
   }
 }
 

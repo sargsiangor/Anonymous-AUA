@@ -38,7 +38,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png?v=20261113_1" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/favicon-192x192.png?v=20261113_1" />
   <link rel="shortcut icon" href="/favicon.ico?v=20261113_1" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261227_3" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261227_4" />
 </head>
 
 <body>
@@ -1688,51 +1688,101 @@
     </section>
 
     <!-- ======================================================================
-         VIEW 1.8: <Syllabuses> Course Syllabuses Library
+         VIEW 1.8: <Syllabuses> Course Syllabuses Library & Requests
          ====================================================================== -->
     <section id="view-syllabuses" class="view-section">
       <div class="section-header">
         <div>
           <h1 class="section-title">AUA Course Syllabuses</h1>
           <p class="section-subtitle">
-            Browse and download AUA course syllabuses with AI-summarized key takeaways — or upload a PDF/DOCX to help
-            fellow students.
+            Browse and download AUA course syllabuses with AI-summarized key takeaways — or request one you need.
           </p>
         </div>
-        <button type="button" class="btn-illuminated syllabuses-upload-cta" onclick="openSyllabusUploadModal()">
-          + Upload Syllabus
+        <div class="syllabuses-header-actions">
+          <button type="button" class="btn-glass syllabuses-request-cta" onclick="openSyllabusRequestModal()">
+            🙋 Request Syllabus
+          </button>
+          <button type="button" class="btn-illuminated syllabuses-upload-cta" onclick="openSyllabusUploadModal()">
+            + Upload Syllabus
+          </button>
+        </div>
+      </div>
+
+      <!-- Sub-tab Switcher: Library | Requests -->
+      <div class="syllabuses-subtabs" role="tablist" aria-label="Syllabuses Sections">
+        <button type="button" id="sylSubtabLibrary" class="sched-filter-chip active" role="tab" aria-selected="true"
+          onclick="switchSyllabusesSubtab('library')">
+          📚 Library <span id="sylLibraryTabCount" class="syl-tab-count hidden">0</span>
+        </button>
+        <button type="button" id="sylSubtabRequests" class="sched-filter-chip" role="tab" aria-selected="false"
+          onclick="switchSyllabusesSubtab('requests')">
+          🙋 Requested <span id="sylOpenRequestsBadge" class="syl-tab-count syl-tab-count-hot hidden">0</span>
         </button>
       </div>
 
-      <div class="glass-panel syllabuses-filter-panel">
-        <div class="syllabuses-filter-top">
-          <div class="hn-feed-search-wrap syllabuses-search-wrap">
-            <input type="text" id="syllabusSearchInput" class="input-glass hn-feed-search-input"
-              placeholder="Search code (CS 121), course, instructor, or term..."
-              oninput="onSyllabusSearchInput(this.value)" />
-            <button type="button" id="syllabusSearchClearBtn" class="hn-search-clear-btn hidden"
-              onclick="clearSyllabusSearch()" aria-label="Clear search">&times;</button>
+      <!-- SUB-VIEW A: Library -->
+      <div id="syllabusesLibraryPanel">
+        <div class="glass-panel syllabuses-filter-panel">
+          <div class="syllabuses-filter-top">
+            <div class="hn-feed-search-wrap syllabuses-search-wrap">
+              <input type="text" id="syllabusSearchInput" class="input-glass hn-feed-search-input"
+                placeholder="Search code (CS 121), course, instructor, or term..."
+                oninput="onSyllabusSearchInput(this.value)" />
+              <button type="button" id="syllabusSearchClearBtn" class="hn-search-clear-btn hidden"
+                onclick="clearSyllabusSearch()" aria-label="Clear search">&times;</button>
+            </div>
+            <div class="syllabuses-filter-selects">
+              <select id="syllabusTermFilterSelect" class="select-glass syllabuses-select"
+                onchange="onSyllabusTermFilterChange(this.value)" aria-label="Filter by term">
+                <option value="">All Terms</option>
+              </select>
+              <select id="syllabusSortSelect" class="select-glass syllabuses-select"
+                onchange="onSyllabusSortChange(this.value)" aria-label="Sort syllabuses">
+                <option value="newest">Newest</option>
+                <option value="code">Course Code (A–Z)</option>
+                <option value="downloads">Most Downloaded</option>
+              </select>
+            </div>
+            <span id="syllabusesCountSummary" class="groups-count-summary syllabuses-count-summary"></span>
           </div>
-          <div class="syllabuses-filter-selects">
-            <select id="syllabusTermFilterSelect" class="select-glass syllabuses-select"
-              onchange="onSyllabusTermFilterChange(this.value)" aria-label="Filter by term">
-              <option value="">All Terms</option>
-            </select>
-            <select id="syllabusSortSelect" class="select-glass syllabuses-select"
-              onchange="onSyllabusSortChange(this.value)" aria-label="Sort syllabuses">
-              <option value="newest">Newest</option>
-              <option value="code">Course Code (A–Z)</option>
-              <option value="downloads">Most Downloaded</option>
-            </select>
-          </div>
-          <span id="syllabusesCountSummary" class="groups-count-summary syllabuses-count-summary"></span>
+          <div id="syllabusSubjectFilterBar" class="groups-semester-filter-bar syllabuses-subject-bar" role="group"
+            aria-label="Filter syllabuses by subject"></div>
         </div>
-        <div id="syllabusSubjectFilterBar" class="groups-semester-filter-bar syllabuses-subject-bar" role="group"
-          aria-label="Filter syllabuses by subject"></div>
+
+        <div id="syllabusesGrid" class="syllabuses-grid"></div>
+        <div id="syllabusesPagination" class="pagination-bar"></div>
       </div>
 
-      <div id="syllabusesGrid" class="syllabuses-grid"></div>
-      <div id="syllabusesPagination" class="pagination-bar"></div>
+      <!-- SUB-VIEW B: Requested Syllabuses -->
+      <div id="syllabusesRequestsPanel" class="hidden">
+        <div class="glass-panel syllabuses-filter-panel">
+          <div class="syllabuses-filter-top">
+            <div class="hn-feed-search-wrap syllabuses-search-wrap">
+              <input type="text" id="sylReqSearchInput" class="input-glass hn-feed-search-input"
+                placeholder="Search requested courses, instructors, or semesters..."
+                oninput="onSylReqSearchInput(this.value)" />
+              <button type="button" id="sylReqSearchClearBtn" class="hn-search-clear-btn hidden"
+                onclick="clearSylReqSearch()" aria-label="Clear search">&times;</button>
+            </div>
+            <div class="syllabuses-filter-selects">
+              <select id="sylReqStatusSelect" class="select-glass syllabuses-select"
+                onchange="onSylReqStatusChange(this.value)" aria-label="Filter request status">
+                <option value="open">Open Requests</option>
+                <option value="fulfilled">Fulfilled</option>
+              </select>
+              <select id="sylReqSortSelect" class="select-glass syllabuses-select"
+                onchange="onSylReqSortChange(this.value)" aria-label="Sort requests">
+                <option value="most_needed">Most Needed</option>
+                <option value="newest">Newest</option>
+              </select>
+            </div>
+            <span id="sylReqCountSummary" class="groups-count-summary syllabuses-count-summary"></span>
+          </div>
+        </div>
+
+        <div id="syllabusRequestsGrid" class="syllabuses-grid"></div>
+        <div id="syllabusRequestsPagination" class="pagination-bar"></div>
+      </div>
     </section>
 
     <!-- ======================================================================
@@ -2885,6 +2935,9 @@
         </p>
       </div>
 
+      <!-- Fulfilling Request Context Banner (Shown only when uploading for a specific request) -->
+      <div id="syllabusFulfillBanner" class="syllabus-fulfill-banner hidden"></div>
+
       <!-- STEP 1: File Picker & AI Scan -->
       <div id="syllabusStep1Wrap">
         <label id="syllabusDropzone" class="syllabus-upload-dropzone" for="syllabusFileInput">
@@ -2901,6 +2954,7 @@
 
         <div id="syllabusScanErrorBox" class="syllabus-alert-box syllabus-alert-error hidden"></div>
         <div id="syllabusDuplicateNotice" class="syllabus-duplicate-card hidden"></div>
+        <div id="syllabusMismatchNotice" class="syllabus-mismatch-card hidden"></div>
 
         <div class="group-modal-actions syllabus-sticky-actions" style="margin-top: 16px;">
           <button type="button" class="btn-glass group-cancel-btn" onclick="closeSyllabusUploadModal()">Cancel</button>
@@ -2913,6 +2967,7 @@
 
       <!-- STEP 2: Review / Edit Extracted Fields & Publish -->
       <form id="syllabusStep2Form" class="group-modal-form hidden" onsubmit="submitSyllabusForm(event)">
+        <div id="syllabusMatchVerifiedBanner" class="syllabus-alert-box syllabus-alert-success hidden"></div>
         <div id="syllabusSimilarNotice" class="syllabus-alert-box syllabus-alert-info hidden"></div>
 
         <div class="syllabus-form-row-2">
@@ -2978,11 +3033,83 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20261227_1"></script>
+  <!-- ========================================================================
+       MODAL: Request a Missing Course Syllabus
+       ======================================================================== -->
+  <div id="syllabusRequestModal" class="modal-backdrop hidden"
+    onclick="if(event.target===this) closeSyllabusRequestModal()">
+    <div class="glass-panel modal-card syllabus-upload-modal-card" role="dialog" aria-modal="true"
+      aria-labelledby="syllabusRequestModalTitle">
+      <div class="modal-drag-handle"></div>
+      <button type="button" class="modal-close syllabus-modal-close" onclick="closeSyllabusRequestModal()"
+        aria-label="Close">&times;</button>
+
+      <div class="syllabus-modal-hero">
+        <h2 id="syllabusRequestModalTitle" class="group-modal-title">Request a Syllabus</h2>
+        <p class="group-modal-subtitle">
+          Can&rsquo;t find a syllabus? Request it here so fellow AUA students can upload it for you.
+        </p>
+      </div>
+
+      <div id="sylReqAlreadyInLibraryBox" class="syllabus-duplicate-card hidden" style="margin-top:0; margin-bottom:14px;"></div>
+
+      <form id="syllabusRequestForm" class="group-modal-form" onsubmit="submitSyllabusRequestForm(event)">
+        <div class="group-field-block syl-ac-wrap">
+          <label class="field-label" for="sylReqCourseCodeInput">Course Code *</label>
+          <input type="text" id="sylReqCourseCodeInput" class="input-glass" autocomplete="off"
+            placeholder="Start typing code or course name (e.g. CS 211, CHSS 241)..." maxlength="80"
+            oninput="onSylReqCourseInput(this.value)" onfocus="onSylReqCourseInput(this.value)" required />
+          <div id="sylReqCourseDropdown" class="course-dropdown"></div>
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="sylReqCourseNameInput">Course Name (Auto-filled or Optional)</label>
+          <input type="text" id="sylReqCourseNameInput" class="input-glass" maxlength="200"
+            placeholder="e.g. Introduction to Algorithms" />
+        </div>
+
+        <div class="group-field-block syl-ac-wrap">
+          <label class="field-label" for="sylReqInstructorInput">Instructor (Optional — leave blank for Any)</label>
+          <input type="text" id="sylReqInstructorInput" class="input-glass" autocomplete="off"
+            placeholder="Search AUA instructor or leave empty for Any Instructor..." maxlength="160"
+            oninput="onSylReqInstructorInput(this.value)" onfocus="onSylReqInstructorInput(this.value)" />
+          <div id="sylReqInstructorDropdown" class="course-dropdown"></div>
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="sylReqSemesterSelect">Semester</label>
+          <select id="sylReqSemesterSelect" class="select-glass" onchange="onSylReqSemesterSelectChange(this.value)">
+            <option value="">Any Semester (Recommended)</option>
+          </select>
+          <input type="text" id="sylReqCustomSemesterInput" class="input-glass hidden" style="margin-top:8px;"
+            maxlength="64" placeholder="Enter semester (e.g. Fall 2024)" />
+        </div>
+
+        <div class="group-field-block">
+          <label class="field-label" for="sylReqNotesInput">Short Note (Optional)</label>
+          <input type="text" id="sylReqNotesInput" class="input-glass" maxlength="280"
+            placeholder="e.g. Looking for grading breakdown / latest semester version" />
+        </div>
+
+        <div id="sylReqGuestTurnstileWrap" class="hn-turnstile-wrap hidden">
+          <div id="turnstileSlot_sylreq" class="turnstile-slot"></div>
+        </div>
+
+        <div class="group-modal-actions syllabus-sticky-actions">
+          <button type="button" class="btn-glass group-cancel-btn" onclick="closeSyllabusRequestModal()">Cancel</button>
+          <button type="submit" id="sylReqSubmitBtn" class="btn-illuminated group-submit-btn">
+            🙋 Post Request
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=20261227_2"></script>
   <script src="/static/scheduler_themes.js?v=20261224_1"></script>
   <script src="/static/gened_tracker.js?v=20261223_2"></script>
   <script src="/static/have_need_v2.js?v=20261227_1"></script>
-  <script src="/static/syllabuses.js?v=20261227_3"></script>
+  <script src="/static/syllabuses.js?v=20261227_4"></script>
 </body>
 
 </html>
