@@ -242,7 +242,7 @@ async def handle_inbox_deeplink(
 
     # Ready for composition
     async with get_db_session() as ctx_session:
-        active_ctx = await get_active_chat_context(ctx_session, user_id=sender_id)
+        active_ctx = await get_active_chat_context(ctx_session, user_id=user_id)
 
     await state.set_state(InboxState.waiting_for_message)
     await state.update_data(owner_id=inbox.user_id, inbox_token=token)
