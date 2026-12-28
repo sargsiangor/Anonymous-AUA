@@ -1115,6 +1115,16 @@ function loadTurnstileScript() {
 function getTurnstileTokenForTab(tab) {
   const cached = (state.turnstileTokens?.[tab] || "").trim();
   if (cached) return cached;
+  const widgetId = state.turnstileWidgetIds?.[tab];
+  if (widgetId !== undefined && window.turnstile && typeof window.turnstile.getResponse === "function") {
+    try {
+      const liveResp = (window.turnstile.getResponse(widgetId) || "").trim();
+      if (liveResp) {
+        state.turnstileTokens[tab] = liveResp;
+        return liveResp;
+      }
+    } catch { }
+  }
   const input = document.querySelector(`#turnstileSlot_${tab} input[name="cf-turnstile-response"]`);
   return (input?.value || "").trim();
 }
@@ -1146,17 +1156,35 @@ async function renderTurnstileWidgetForTab(tab) {
     return;
   }
   slot.style.display = "flex";
+  slot.style.minHeight = "66px";
+  slot.style.alignItems = "center";
+  slot.style.justifyContent = "center";
+
+  // Wait one frame so newly opened modals finish switching from display:none -> display:flex
+  await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+
   try {
     const turnstile = await loadTurnstileScript();
     if (!turnstile || typeof turnstile.render !== "function") return;
-    if (state.turnstileWidgetIds[tab] !== undefined) {
-      resetTurnstileWidget(tab);
-      return;
+
+    // Always cleanly remove any previous widget instance before rendering fresh
+    // (prevents Turnstile from hanging forever after modal close/reopen or hidden reset)
+    const prevId = state.turnstileWidgetIds[tab];
+    if (prevId !== undefined) {
+      try {
+        if (typeof turnstile.remove === "function") turnstile.remove(prevId);
+      } catch { }
+      delete state.turnstileWidgetIds[tab];
     }
+    state.turnstileTokens[tab] = "";
     slot.innerHTML = "";
+
     state.turnstileWidgetIds[tab] = turnstile.render(slot, {
       sitekey: siteKey,
       theme: "dark",
+      appearance: "always",
+      retry: "auto",
+      "retry-interval": 2000,
       callback: (token) => {
         state.turnstileTokens[tab] = token || "";
       },
@@ -1167,7 +1195,10 @@ async function renderTurnstileWidgetForTab(tab) {
         state.turnstileTokens[tab] = "";
       },
     });
-  } catch { }
+  } catch {
+    state.turnstileTokens[tab] = "";
+    slot.innerHTML = `<button type="button" class="btn-glass btn-sm" onclick="renderTurnstileWidgetForTab('${tab}')">↻ Reload Security Check</button>`;
+  }
 }
 
 function switchAuthTab(tab, clearAlert = true) {

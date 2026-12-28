@@ -865,14 +865,15 @@
     const isSignedIn = _isSignedIn();
     const tsWrap = document.getElementById("sylReqGuestTurnstileWrap");
     if (tsWrap) tsWrap.classList.toggle("hidden", isSignedIn);
-    if (!isSignedIn && typeof renderTurnstileWidgetForTab === "function") {
-      renderTurnstileWidgetForTab("sylreq");
-    }
 
     const modal = document.getElementById("syllabusRequestModal");
     if (modal) {
       modal.classList.remove("hidden");
       modal.classList.add("open");
+    }
+
+    if (!isSignedIn && typeof renderTurnstileWidgetForTab === "function") {
+      renderTurnstileWidgetForTab("sylreq");
     }
   }
 
@@ -1236,14 +1237,14 @@
     if (anonRow) anonRow.classList.toggle("hidden", !isSignedIn);
     if (tsWrap) tsWrap.classList.toggle("hidden", isSignedIn);
 
-    if (!isSignedIn && typeof renderTurnstileWidgetForTab === "function") {
-      renderTurnstileWidgetForTab("syllabuses");
-    }
-
     const modal = document.getElementById("syllabusUploadModal");
     if (modal) {
       modal.classList.remove("hidden");
       modal.classList.add("open");
+    }
+
+    if (!isSignedIn && typeof renderTurnstileWidgetForTab === "function") {
+      renderTurnstileWidgetForTab("syllabuses");
     }
   }
 
@@ -1426,8 +1427,12 @@
       const tsToken = _getTurnstileToken("syllabuses");
       const st = _getAppState();
       if (st && st.turnstileSiteKey && !tsToken) {
+        const slot = document.getElementById("turnstileSlot_syllabuses");
+        if (slot && slot.childElementCount === 0 && typeof renderTurnstileWidgetForTab === "function") {
+          renderTurnstileWidgetForTab("syllabuses");
+        }
         if (errBox) {
-          errBox.textContent = "Please wait for the Cloudflare security check to finish first.";
+          errBox.textContent = "Please complete the Cloudflare security check above, then tap Scan Syllabus.";
           errBox.classList.remove("hidden");
         }
         return;
