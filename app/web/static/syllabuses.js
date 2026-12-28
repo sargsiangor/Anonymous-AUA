@@ -44,6 +44,28 @@
     pendingScanData: null,
   };
 
+  function _getAppState() {
+    return typeof state !== "undefined" ? state : (window.state || null);
+  }
+
+  function _isSignedIn() {
+    const st = _getAppState();
+    return Boolean(st && st.user);
+  }
+
+  function _getTurnstileToken(tab) {
+    if (typeof getTurnstileTokenForTab === "function") {
+      const t = getTurnstileTokenForTab(tab);
+      if (t) return t;
+    }
+    const st = _getAppState();
+    if (st && st.turnstileTokens && st.turnstileTokens[tab]) {
+      return st.turnstileTokens[tab];
+    }
+    const hiddenInp = document.querySelector(`#turnstileSlot_${tab} input[name="cf-turnstile-response"]`);
+    return (hiddenInp && hiddenInp.value) || "";
+  }
+
   function _getMapFromStorage(key) {
     try {
       const raw = localStorage.getItem(key);
@@ -840,7 +862,7 @@
       if (codeInp) codeInp.value = prefillCode;
     }
 
-    const isSignedIn = Boolean(window.state && window.state.user);
+    const isSignedIn = _isSignedIn();
     const tsWrap = document.getElementById("sylReqGuestTurnstileWrap");
     if (tsWrap) tsWrap.classList.toggle("hidden", isSignedIn);
     if (!isSignedIn && typeof renderTurnstileWidgetForTab === "function") {
@@ -887,11 +909,19 @@
       return;
     }
 
-    const isSignedIn = Boolean(window.state && window.state.user);
+    const isSignedIn = _isSignedIn();
     const payload = { course_code, course_name, instructor, term_label, notes };
     if (!isSignedIn) {
-      const tsToken = (window.state && window.state.turnstileTokens && window.state.turnstileTokens.sylreq) || "";
-      if (tsToken) payload.turnstile_token = tsToken;
+      const tsToken = _getTurnstileToken("sylreq");
+      const st = _getAppState();
+      if (st && st.turnstileSiteKey && !tsToken) {
+        showToast("Please complete the Cloudflare verification challenge first.", true);
+        return;
+      }
+      if (tsToken) {
+        payload.turnstile_token = tsToken;
+        payload.cf_turnstile_response = tsToken;
+      }
     }
 
     const prevText = submitBtn ? submitBtn.textContent : "🙋 Post Request";
@@ -1200,7 +1230,7 @@
     }
     if (pubBtn) pubBtn.textContent = fulfillReq ? "✓ Fulfill & Publish" : "Publish Syllabus";
 
-    const isSignedIn = Boolean(window.state && window.state.user);
+    const isSignedIn = _isSignedIn();
     const anonRow = document.getElementById("syllabusAnonCheckboxRow");
     const tsWrap = document.getElementById("syllabusGuestTurnstileWrap");
     if (anonRow) anonRow.classList.toggle("hidden", !isSignedIn);
@@ -1386,16 +1416,26 @@
       misBox.classList.add("hidden");
     }
 
-    const isSignedIn = Boolean(window.state && window.state.user);
+    const isSignedIn = _isSignedIn();
     const fd = new FormData();
     fd.append("file", sylState.selectedFile);
     if (sylState.fulfillingRequest && sylState.fulfillingRequest.id) {
       fd.append("request_id", String(sylState.fulfillingRequest.id));
     }
     if (!isSignedIn) {
-      const tsToken =
-        (window.state && window.state.turnstileTokens && window.state.turnstileTokens.syllabuses) || "";
-      if (tsToken) fd.append("turnstile_token", tsToken);
+      const tsToken = _getTurnstileToken("syllabuses");
+      const st = _getAppState();
+      if (st && st.turnstileSiteKey && !tsToken) {
+        if (errBox) {
+          errBox.textContent = "Please wait for the Cloudflare security check to finish first.";
+          errBox.classList.remove("hidden");
+        }
+        return;
+      }
+      if (tsToken) {
+        fd.append("turnstile_token", tsToken);
+        fd.append("cf_turnstile_response", tsToken);
+      }
     }
 
     const prevText = scanBtn ? scanBtn.textContent : "✦ Scan Syllabus";
@@ -1520,7 +1560,7 @@
       : "";
 
     const hasGuestTok = Boolean(_getMapFromStorage(GUEST_SYLLABUS_TOKENS_KEY)[String(item.id)]);
-    const isSignedInOwner = Boolean(window.state && window.state.user && item.is_owner && !hasGuestTok);
+    const isSignedInOwner = Boolean(_isSignedIn() && item.is_owner && !hasGuestTok);
     const anonRow = document.getElementById("syllabusAnonCheckboxRow");
     const anonCb = document.getElementById("syllabusAnonymousCheckbox");
     if (anonRow) anonRow.classList.toggle("hidden", !isSignedInOwner);
