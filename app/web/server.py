@@ -1399,6 +1399,7 @@ def serialize_academic_feedback(
         "would_take_again": getattr(fb, "would_take_again", None),
         "upvotes": upvotes,
         "downvotes": downvotes,
+        "total_votes": upvotes + downvotes,
         "vote_score": vote_score,
         "user_vote": user_vote,
         "is_anonymous": fb.is_anonymous or fb.web_user_id is None,

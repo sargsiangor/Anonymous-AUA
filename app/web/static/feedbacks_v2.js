@@ -448,27 +448,41 @@ function _renderWtaPillHtml(wta) {
   return "";
 }
 
+function _fbFormatVoteTotal(total) {
+  const n = Number(total || 0);
+  if (n <= 0) return "";
+  return `${n} ${n === 1 ? "vote" : "votes"}`;
+}
+
 function _renderVoteBoxHtml(fb) {
+  const up = Number(fb.upvotes || 0);
+  const down = Number(fb.downvotes || 0);
+  const total = Number(fb.total_votes !== undefined ? fb.total_votes : up + down);
   const score = Number(fb.vote_score || 0);
   const uv = Number(fb.user_vote || 0);
   const scoreClass = score > 0 ? "pos" : score < 0 ? "neg" : "";
+  const breakdownTitle = `${up} agree • ${down} disagree (${total} total)`;
+  const totalText = _fbFormatVoteTotal(total);
   return `
-    <div class="fb-vote-box" data-fb-id="${fb.id}">
-      <button
-        type="button"
-        class="fb-vote-btn fb-vote-up ${uv === 1 ? "active" : ""}"
-        onclick="toggleFeedbackVote(${fb.id}, 1)"
-        title="Agree with this review"
-        aria-label="Agree with review"
-      >&#9650;</button>
-      <span class="fb-vote-score ${scoreClass}" title="${Number(fb.upvotes || 0)} agree • ${Number(fb.downvotes || 0)} disagree">${score}</span>
-      <button
-        type="button"
-        class="fb-vote-btn fb-vote-down ${uv === -1 ? "active" : ""}"
-        onclick="toggleFeedbackVote(${fb.id}, -1)"
-        title="Disagree with this review"
-        aria-label="Disagree with review"
-      >&#9660;</button>
+    <div class="fb-vote-group" data-fb-id="${fb.id}">
+      <div class="fb-vote-box">
+        <button
+          type="button"
+          class="fb-vote-btn fb-vote-up ${uv === 1 ? "active" : ""}"
+          onclick="toggleFeedbackVote(${fb.id}, 1)"
+          title="Agree with this review"
+          aria-label="Agree with review"
+        >&#9650;</button>
+        <span class="fb-vote-score ${scoreClass}" title="${escapeHtml(breakdownTitle)}">${score}</span>
+        <button
+          type="button"
+          class="fb-vote-btn fb-vote-down ${uv === -1 ? "active" : ""}"
+          onclick="toggleFeedbackVote(${fb.id}, -1)"
+          title="Disagree with this review"
+          aria-label="Disagree with review"
+        >&#9660;</button>
+      </div>
+      <span class="fb-vote-total ${total > 0 ? "" : "hidden"}" title="${escapeHtml(breakdownTitle)}">${totalText}</span>
     </div>
   `;
 }
@@ -487,26 +501,35 @@ window.toggleFeedbackVote = async function toggleFeedbackVote(fbId, vote) {
       method: "POST",
       body: JSON.stringify({ vote }),
     });
+    const total = Number(res?.total_votes !== undefined ? res.total_votes : Number(res?.upvotes || 0) + Number(res?.downvotes || 0));
     const item = (state.fbItems || []).find((x) => Number(x.id) === Number(fbId));
     if (item && res) {
       item.upvotes = res.upvotes;
       item.downvotes = res.downvotes;
+      item.total_votes = total;
       item.vote_score = res.vote_score;
       item.user_vote = res.user_vote;
     }
-    const box = document.querySelector(`.fb-vote-box[data-fb-id="${fbId}"]`);
-    if (box && res) {
-      const scoreEl = box.querySelector(".fb-vote-score");
-      const upBtn = box.querySelector(".fb-vote-up");
-      const downBtn = box.querySelector(".fb-vote-down");
+    const group = document.querySelector(`.fb-vote-group[data-fb-id="${fbId}"]`);
+    if (group && res) {
+      const breakdownTitle = `${res.upvotes} agree • ${res.downvotes} disagree (${total} total)`;
+      const scoreEl = group.querySelector(".fb-vote-score");
+      const upBtn = group.querySelector(".fb-vote-up");
+      const downBtn = group.querySelector(".fb-vote-down");
+      const totalEl = group.querySelector(".fb-vote-total");
       if (scoreEl) {
         scoreEl.textContent = String(res.vote_score);
         scoreEl.classList.toggle("pos", res.vote_score > 0);
         scoreEl.classList.toggle("neg", res.vote_score < 0);
-        scoreEl.title = `${res.upvotes} agree • ${res.downvotes} disagree`;
+        scoreEl.title = breakdownTitle;
       }
       if (upBtn) upBtn.classList.toggle("active", res.user_vote === 1);
       if (downBtn) downBtn.classList.toggle("active", res.user_vote === -1);
+      if (totalEl) {
+        totalEl.textContent = _fbFormatVoteTotal(total);
+        totalEl.classList.toggle("hidden", total <= 0);
+        totalEl.title = breakdownTitle;
+      }
     }
   } catch (err) {
     showToast(err.message, true);

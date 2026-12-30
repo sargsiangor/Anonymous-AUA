@@ -15080,6 +15080,12 @@ html[data-theme="christmas"] .home-ai-card {
   flex-wrap: wrap;
 }
 
+.fb-vote-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .fb-vote-box {
   display: inline-flex;
   align-items: center;
@@ -15088,6 +15094,18 @@ html[data-theme="christmas"] .home-ai-card {
   border-radius: var(--radius-sm);
   background: var(--bg-input);
   border: 1px solid rgba(var(--accent-rgb), 0.22);
+}
+
+.fb-vote-total {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.fb-vote-total.hidden {
+  display: none;
 }
 
 .fb-vote-btn {

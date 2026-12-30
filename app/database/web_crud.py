@@ -3086,6 +3086,7 @@ async def get_feedback_votes_map(
         out[fid_i] = {
             "upvotes": tot_up,
             "downvotes": tot_down,
+            "total_votes": tot_up + tot_down,
             "vote_score": tot_up - tot_down,
             "user_vote": viewer_votes.get(fid_i, 0),
         }
