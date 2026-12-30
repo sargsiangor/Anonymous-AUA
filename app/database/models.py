@@ -959,7 +959,11 @@ class AcademicFeedback(Base):
     is_anonymous: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, server_default=text("true"))
     remote_review_id: Mapped[Optional[int]] = mapped_column(BigInteger, unique=True, index=True, nullable=True)
     remote_professor_id: Mapped[Optional[int]] = mapped_column(BigInteger, index=True, nullable=True)
+    instructor_name: Mapped[Optional[str]] = mapped_column(String(160), index=True, nullable=True)
+    course_code: Mapped[Optional[str]] = mapped_column(String(32), index=True, nullable=True)
+    course_title: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
     course_name: Mapped[Optional[str]] = mapped_column(String(256), nullable=True)
+    linked_courses_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     would_take_again: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     moderation_status: Mapped[str] = mapped_column(
         String(16), default="approved", nullable=False, server_default=text("'approved'"), index=True
@@ -972,6 +976,48 @@ class AcademicFeedback(Base):
     )
 
     web_user = relationship("WebUser", foreign_keys=[web_user_id])
+
+
+class AcademicFeedbackVote(Base):
+    """Stores one signed-in user's agree (+1) or disagree (-1) vote per AcademicFeedback."""
+    __tablename__ = "academic_feedback_votes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    feedback_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("academic_feedbacks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    web_user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("web_users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    vote: Mapped[int] = mapped_column(Integer, nullable=False)  # +1 agree, -1 disagree
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("feedback_id", "web_user_id", name="uq_academic_feedback_vote_user"),
+    )
+
+
+class CourseAliasCache(Base):
+    """Caches raw JenzaReviews course text -> standardized AUA course code(s) + title(s)."""
+    __tablename__ = "course_alias_cache"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    raw_key: Mapped[str] = mapped_column(String(280), unique=True, nullable=False, index=True)
+    raw_text: Mapped[str] = mapped_column(String(256), nullable=False)
+    resolved_courses_json: Mapped[str] = mapped_column(
+        Text, default="[]", nullable=False, server_default=text("'[]'")
+    )
+    resolver_source: Mapped[str] = mapped_column(
+        String(24), default="deterministic", nullable=False, server_default=text("'deterministic'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
 class WebAnalyticsEvent(Base):
     """Stores user interaction events, button clicks, and module engagements on AUA Hub."""

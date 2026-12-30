@@ -38,7 +38,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png?v=20261113_1" />
   <link rel="icon" type="image/png" sizes="192x192" href="/static/favicon-192x192.png?v=20261113_1" />
   <link rel="shortcut icon" href="/favicon.ico?v=20261113_1" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261227_4" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261230_1" />
 </head>
 
 <body>
@@ -1614,7 +1614,7 @@
 
           <form id="feedbackForm" onsubmit="submitAcademicFeedback(event)">
             <!-- Searchable Target Picker (Instructor or Course) -->
-            <div style="margin-bottom: 16px;" class="course-picker-wrapper">
+            <div style="margin-bottom: 14px;" class="course-picker-wrapper">
               <label id="fbPickerLabel" class="field-label" for="fbTargetSearch">
                 Select Instructor / Lecturer
               </label>
@@ -1625,8 +1625,23 @@
               <div id="fbSelectedTargetContainer"></div>
             </div>
 
+            <!-- Optional Secondary Picker (Course on Instructor tab, Instructor on Course tab) -->
+            <div id="fbSecondaryPickerWrap" style="margin-bottom: 16px;" class="course-picker-wrapper">
+              <label id="fbSecondaryLabel" class="field-label" for="fbSecondarySearch">
+                Course Taken <span class="fb-opt-tag">(Optional)</span>
+              </label>
+              <input type="text" id="fbSecondarySearch" class="input-glass"
+                placeholder="Search course code or title (e.g. ENGS 115, Calculus)..." autocomplete="off"
+                onfocus="openFeedbackSecondaryDropdown()" oninput="filterFeedbackSecondaryDropdown(this.value)" />
+              <div id="fbSecondaryDropdown" class="course-dropdown"></div>
+              <div id="fbSelectedSecondaryContainer"></div>
+              <div id="fbSecondaryHint" class="field-hint">
+                Adding a course shows your review under both Instructors &amp; Courses.
+              </div>
+            </div>
+
             <!-- 5-Star Rating -->
-            <div style="margin-bottom: 16px;">
+            <div style="margin-bottom: 14px;">
               <label class="field-label">Overall Rating</label>
               <div class="star-rating-picker" id="fbStarPicker">
                 <button type="button" class="star-btn active" onclick="setFeedbackRating(1)">&#9733;</button>
@@ -1639,13 +1654,29 @@
               </div>
             </div>
 
+            <!-- Would Take Again? (Yes / No / Skip) -->
+            <div style="margin-bottom: 16px;">
+              <label class="field-label">Would you take this again? <span class="fb-opt-tag">(Optional)</span></label>
+              <div class="fb-wta-picker" id="fbWtaPicker" role="group" aria-label="Would take again">
+                <button type="button" class="fb-wta-btn" data-wta="yes" onclick="setFeedbackWouldTakeAgain(true)">
+                  &#10003; Yes
+                </button>
+                <button type="button" class="fb-wta-btn" data-wta="no" onclick="setFeedbackWouldTakeAgain(false)">
+                  &#10005; No
+                </button>
+                <button type="button" class="fb-wta-btn active" data-wta="skip" onclick="setFeedbackWouldTakeAgain(null)">
+                  Skip
+                </button>
+              </div>
+            </div>
+
             <!-- Feedback Textarea -->
             <div style="margin-bottom: 14px;">
               <label class="field-label" for="fbCommentInput">Your Feedback</label>
               <textarea id="fbCommentInput" class="textarea-glass" rows="4" minlength="20" maxlength="2000"
                 placeholder="Share your honest thoughts on teaching style, grading, workload, exams, or tips for taking this class (min 20 characters)..."
                 required></textarea>
-              <div class="field-hint">1 rating per student per instructor/course — submitting again updates your existing review.</div>
+              <div class="field-hint">1 review per student per (instructor, course) — submitting again for the same pair updates your review.</div>
             </div>
 
             <!-- Anonymous Toggle -->
@@ -1667,18 +1698,28 @@
         <!-- Right Panel: Search Target & Recent Written Feedbacks -->
         <div>
           <div class="glass-panel fb-filter-bar"
-            style="padding: 16px 20px; margin-bottom: 16px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
-            <div style="flex: 1; min-width: 240px;" class="course-picker-wrapper">
+            style="padding: 16px 20px; margin-bottom: 16px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+            <div style="flex: 1; min-width: 220px;" class="course-picker-wrapper">
               <input type="text" id="fbFilterSearch" class="input-glass"
-                placeholder="Search instructor or keywords to view feedbacks..." autocomplete="off"
+                placeholder="Search instructor, course code, or keywords..." autocomplete="off"
                 onfocus="openFeedbackFilterSuggestions()" oninput="onFeedbackFilterInput(this.value)" />
               <div id="fbFilterDropdown" class="course-dropdown"></div>
             </div>
 
-            <button id="fbClearFilterBtn" class="btn-glass" style="display: none;"
-              onclick="clearFeedbackTargetFilter()">
-              Show All Recent
-            </button>
+            <div class="fb-filter-controls">
+              <select id="fbSortSelect" class="select-glass fb-sort-select" aria-label="Sort feedbacks"
+                onchange="onFeedbackSortChange(this.value)">
+                <option value="newest">Newest</option>
+                <option value="most_agreed">Most Agreed</option>
+                <option value="highest_rated">Highest Rated</option>
+                <option value="lowest_rated">Lowest Rated</option>
+              </select>
+
+              <button id="fbClearFilterBtn" class="btn-glass" style="display: none;"
+                onclick="clearFeedbackTargetFilter()">
+                Show All
+              </button>
+            </div>
           </div>
 
           <div id="fbTargetOverviewArea"></div>
@@ -3110,6 +3151,7 @@
   <script src="/static/gened_tracker.js?v=20261223_2"></script>
   <script src="/static/have_need_v2.js?v=20261227_1"></script>
   <script src="/static/syllabuses.js?v=20261228_2"></script>
+  <script src="/static/feedbacks_v2.js?v=20261230_1"></script>
 </body>
 
 </html>

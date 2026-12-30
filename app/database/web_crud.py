@@ -27,6 +27,7 @@ from app.database.crud import (
 )
 from app.database.models import (
     AcademicFeedback,
+    AcademicFeedbackVote,
     AIUsageLog,
     AnonymousDropQueue,
     AnonymousInbox,
@@ -38,6 +39,7 @@ from app.database.models import (
     BotActivitySnapshot,
     ChatInvite,
     Course,
+    CourseAliasCache,
     CourseSyllabus,
     GROUP_CHAT_CATEGORIES,
     GenEdCatalogCourse,
@@ -2477,86 +2479,173 @@ async def mark_spam_chat_read(
 
 
 # ==============================================================================
-# Academic Feedbacks (Instructors & Courses)
+# Academic Feedbacks (Instructors & Courses — Unified Visibility + Voting)
 # ==============================================================================
 
-async def get_feedback_catalog(session: AsyncSession) -> Dict[str, Any]:
-    """Build deduplicated Instructor and Course catalogs from the courses table with aggregated ratings."""
-    sem_label = await get_active_semester_label(session)
-    stmt = select(Course)
-    if sem_label:
-        stmt = stmt.where(Course.semester_label == sem_label)
-    all_courses = list((await session.execute(stmt)).scalars().all())
+def _parse_linked_courses_json(raw_json: Optional[str]) -> List[Dict[str, str]]:
+    """Safely parse `linked_courses_json` into a list of {'code', 'title'} dicts."""
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, list):
+            return []
+        out: List[Dict[str, str]] = []
+        seen: Set[str] = set()
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or "").strip()
+            title = str(item.get("title") or code).strip()
+            if code and code.upper() not in seen:
+                seen.add(code.upper())
+                out.append({"code": code, "title": title})
+        return out
+    except Exception:
+        return []
 
-    # Aggregate ratings per (target_type, target_key) — approved reviews only
-    stats_stmt = (
-        select(
-            AcademicFeedback.target_type,
-            AcademicFeedback.target_key,
-            func.count(AcademicFeedback.id),
-            func.avg(AcademicFeedback.rating),
-        )
-        .where(AcademicFeedback.moderation_status == "approved")
-        .group_by(AcademicFeedback.target_type, AcademicFeedback.target_key)
-    )
-    stats_rows = (await session.execute(stats_stmt)).all()
-    stats_map: Dict[Tuple[str, str], Tuple[int, float]] = {}
-    for t_type, t_key, cnt, avg_val in stats_rows:
-        stats_map[(t_type, (t_key or "").upper())] = (int(cnt or 0), round(float(avg_val or 0.0), 2))
+
+async def get_feedback_catalog(session: AsyncSession) -> Dict[str, Any]:
+    """Build deduplicated Instructor and Course catalogs across all semesters + GenEd + Syllabuses + JenzaReviews."""
+    from app.services.course_resolver import canonical_course_code, compact_course_code
+
+    sem_label = await get_active_semester_label(session)
+
+    # Load ALL semesters of Sonis courses so older reviewed courses (e.g. ENGS 115) appear cleanly
+    all_courses = list((await session.execute(select(Course))).scalars().all())
+    gened_courses = list((await session.execute(select(GenEdCatalogCourse))).scalars().all())
+    syl_courses = list((await session.execute(select(CourseSyllabus))).scalars().all())
 
     instructors_map: Dict[str, Dict[str, Any]] = {}
     courses_map: Dict[str, Dict[str, Any]] = {}
 
+    def _register_course(raw_code: str, raw_title: str, raw_inst: str = "") -> None:
+        canon = canonical_course_code(raw_code)
+        comp = compact_course_code(canon)
+        if not comp:
+            return
+        title = " ".join((raw_title or "").strip().split())
+        if comp not in courses_map:
+            courses_map[comp] = {
+                "key": canon,
+                "title": f"{canon} — {title}" if title else canon,
+                "course_code": canon,
+                "course_title": title,
+                "instructors": set(),
+            }
+        elif title and (
+            not courses_map[comp]["course_title"]
+            or len(title) > len(courses_map[comp]["course_title"])
+        ):
+            courses_map[comp]["course_title"] = title
+            courses_map[comp]["title"] = f"{canon} — {title}"
+        inst = " ".join((raw_inst or "").strip().split())
+        if inst and inst.upper() not in ("TBA", "STAFF", "TBD", "N/A"):
+            courses_map[comp]["instructors"].add(inst)
+
+    def _register_instructor(raw_inst: str, raw_code: str = "", dept: Optional[str] = None) -> None:
+        inst = " ".join((raw_inst or "").strip().split())
+        if not inst or inst.upper() in ("TBA", "STAFF", "TBD", "N/A"):
+            return
+        i_key_upper = inst.upper()
+        if i_key_upper not in instructors_map:
+            instructors_map[i_key_upper] = {
+                "key": inst,
+                "title": inst,
+                "department": (dept or "").strip() or None,
+                "courses": set(),
+            }
+        elif dept and not instructors_map[i_key_upper].get("department"):
+            instructors_map[i_key_upper]["department"] = dept.strip()
+        if raw_code:
+            canon = canonical_course_code(raw_code)
+            if canon:
+                instructors_map[i_key_upper]["courses"].add(canon)
+
     for c in all_courses:
-        code = (c.course_code or "").strip()
-        title = (c.course_title or "").strip()
-        inst = (c.instructor or "").strip()
+        _register_course(c.course_code or "", c.course_title or "", c.instructor or "")
+        _register_instructor(c.instructor or "", c.course_code or "")
 
-        if code:
-            c_key_upper = code.upper()
-            if c_key_upper not in courses_map:
-                courses_map[c_key_upper] = {
-                    "key": code,
-                    "title": f"{code} — {title}" if title else code,
-                    "course_code": code,
-                    "course_title": title,
-                    "instructors": set(),
-                }
-            if inst and inst.upper() not in ("TBA", "STAFF"):
-                courses_map[c_key_upper]["instructors"].add(inst)
+    for gc in gened_courses:
+        _register_course(gc.course_code or "", gc.course_title or "")
 
-        if inst and inst.upper() not in ("TBA", "STAFF"):
-            i_key_upper = inst.upper()
-            if i_key_upper not in instructors_map:
-                instructors_map[i_key_upper] = {
-                    "key": inst,
-                    "title": inst,
-                    "department": None,
-                    "courses": set(),
-                }
-            if code:
-                instructors_map[i_key_upper]["courses"].add(code)
+    for sc in syl_courses:
+        _register_course(sc.course_code or "", sc.course_name or "", sc.instructor or "")
+        _register_instructor(sc.instructor or "", sc.course_code or "")
 
     # Merge professors mirrored from remote jenzareviews database
     jenza_profs = list((await session.execute(select(JenzaProfessor))).scalars().all())
     for jp in jenza_profs:
-        p_name = (jp.name or "").strip()
-        if not p_name or p_name.upper() in ("TBA", "STAFF"):
-            continue
-        i_key_upper = p_name.upper()
-        if i_key_upper not in instructors_map:
-            instructors_map[i_key_upper] = {
-                "key": p_name,
-                "title": p_name,
-                "department": (jp.department or "").strip() or None,
-                "courses": set(),
-            }
-        elif jp.department and not instructors_map[i_key_upper].get("department"):
-            instructors_map[i_key_upper]["department"] = jp.department.strip()
+        _register_instructor(jp.name or "", dept=jp.department)
+
+    # Aggregate unified stats (count, rating sum, would_take_again yes/total) across ALL approved reviews
+    fb_rows = (
+        await session.execute(
+            select(
+                AcademicFeedback.target_type,
+                AcademicFeedback.target_key,
+                AcademicFeedback.target_title,
+                AcademicFeedback.instructor_name,
+                AcademicFeedback.course_code,
+                AcademicFeedback.course_title,
+                AcademicFeedback.linked_courses_json,
+                AcademicFeedback.rating,
+                AcademicFeedback.would_take_again,
+            ).where(AcademicFeedback.moderation_status == "approved")
+        )
+    ).all()
+
+    inst_stats: Dict[str, List[int]] = {}   # upper_name -> [cnt, rating_sum, wta_yes, wta_total]
+    course_stats: Dict[str, List[int]] = {}  # compact_code -> [cnt, rating_sum, wta_yes, wta_total]
+
+    def _bump(bucket: Dict[str, List[int]], k: str, rating: int, wta: Optional[bool]) -> None:
+        arr = bucket.get(k)
+        if arr is None:
+            arr = [0, 0, 0, 0]
+            bucket[k] = arr
+        arr[0] += 1
+        arr[1] += int(rating or 0)
+        if wta is not None:
+            arr[3] += 1
+            if wta:
+                arr[2] += 1
+
+    for t_type, t_key, t_title, inst_name, c_code, c_title, linked_json, rating, wta in fb_rows:
+        eff_inst = (inst_name or (t_key if t_type == "instructor" else "") or "").strip()
+        if eff_inst:
+            _register_instructor(eff_inst)
+            _bump(inst_stats, eff_inst.upper(), rating, wta)
+
+        linked = _parse_linked_courses_json(linked_json)
+        course_entries: List[Tuple[str, str]] = []
+        if linked:
+            course_entries = [(x["code"], x["title"]) for x in linked]
+        elif c_code and c_code.strip():
+            course_entries = [(c_code.strip(), (c_title or "").strip())]
+        elif t_type == "course" and t_key and t_key.strip():
+            fallback_title = (t_title or "").strip()
+            if "—" in fallback_title:
+                fallback_title = fallback_title.split("—", 1)[1].strip()
+            elif " - " in fallback_title:
+                fallback_title = fallback_title.split(" - ", 1)[1].strip()
+            course_entries = [(t_key.strip(), fallback_title)]
+
+        seen_comp: Set[str] = set()
+        for raw_c, raw_t in course_entries:
+            comp = compact_course_code(raw_c)
+            if not comp or comp in seen_comp:
+                continue
+            seen_comp.add(comp)
+            _register_course(raw_c, raw_t, eff_inst)
+            if eff_inst:
+                _register_instructor(eff_inst, raw_c)
+            _bump(course_stats, comp, rating, wta)
 
     instructors_list: List[Dict[str, Any]] = []
     for i_key_upper, info in sorted(instructors_map.items(), key=lambda x: x[1]["title"].lower()):
-        cnt, avg_r = stats_map.get(("instructor", i_key_upper), (0, 0.0))
+        cnt, r_sum, wta_yes, wta_tot = inst_stats.get(i_key_upper, [0, 0, 0, 0])
+        avg_r = round(r_sum / cnt, 2) if cnt else 0.0
+        wta_pct = int(round((wta_yes * 100.0) / wta_tot)) if wta_tot else None
         sorted_codes = sorted(info["courses"])
         if sorted_codes:
             sub = ", ".join(sorted_codes[:8]) + ("..." if len(sorted_codes) > 8 else "")
@@ -2569,12 +2658,16 @@ async def get_feedback_catalog(session: AsyncSession) -> Dict[str, Any]:
                 "subtitle": sub,
                 "reviews_count": cnt,
                 "avg_rating": avg_r,
+                "would_take_again_pct": wta_pct,
+                "would_take_again_total": wta_tot,
             }
         )
 
     courses_list: List[Dict[str, Any]] = []
-    for c_key_upper, info in sorted(courses_map.items(), key=lambda x: x[1]["key"].lower()):
-        cnt, avg_r = stats_map.get(("course", c_key_upper), (0, 0.0))
+    for comp, info in sorted(courses_map.items(), key=lambda x: x[1]["key"].lower()):
+        cnt, r_sum, wta_yes, wta_tot = course_stats.get(comp, [0, 0, 0, 0])
+        avg_r = round(r_sum / cnt, 2) if cnt else 0.0
+        wta_pct = int(round((wta_yes * 100.0) / wta_tot)) if wta_tot else None
         sorted_insts = sorted(info["instructors"])
         courses_list.append(
             {
@@ -2585,6 +2678,8 @@ async def get_feedback_catalog(session: AsyncSession) -> Dict[str, Any]:
                 "subtitle": ", ".join(sorted_insts[:4]) + ("..." if len(sorted_insts) > 4 else ""),
                 "reviews_count": cnt,
                 "avg_rating": avg_r,
+                "would_take_again_pct": wta_pct,
+                "would_take_again_total": wta_tot,
             }
         )
 
@@ -2601,22 +2696,34 @@ async def has_duplicate_user_feedback_comment(
     target_type: str,
     target_key: str,
     comment: str,
+    course_code: Optional[str] = None,
 ) -> bool:
-    """Return True if the same user already posted an identical normalized comment on a different target."""
+    """Return True if the same user already posted an identical normalized comment on a different review slot."""
+    from app.services.course_resolver import canonical_course_code
+
     norm = re.sub(r"\s+", " ", (comment or "").strip().lower())
     if not norm:
         return False
     t_type = target_type.strip().lower()
     t_key_up = target_key.strip().upper()
+    c_code_up = canonical_course_code(course_code or "").upper()
     rows = (
         await session.execute(
-            select(AcademicFeedback.target_type, AcademicFeedback.target_key, AcademicFeedback.comment).where(
-                AcademicFeedback.web_user_id == web_user_id
-            )
+            select(
+                AcademicFeedback.target_type,
+                AcademicFeedback.target_key,
+                AcademicFeedback.course_code,
+                AcademicFeedback.comment,
+            ).where(AcademicFeedback.web_user_id == web_user_id)
         )
     ).all()
-    for r_type, r_key, r_comment in rows:
-        if r_type == t_type and (r_key or "").strip().upper() == t_key_up:
+    for r_type, r_key, r_code, r_comment in rows:
+        same_slot = (
+            r_type == t_type
+            and (r_key or "").strip().upper() == t_key_up
+            and ((r_code or "").strip().upper() == c_code_up)
+        )
+        if same_slot:
             continue
         if re.sub(r"\s+", " ", (r_comment or "").strip().lower()) == norm:
             return True
@@ -2648,6 +2755,48 @@ async def count_recent_extreme_feedbacks(
     return int(cnt or 0)
 
 
+async def _lookup_official_course_title(session: AsyncSession, raw_code: str) -> Tuple[str, Optional[str]]:
+    """Canonicalize a course code and look up its official title from Sonis / GenEd / Syllabuses."""
+    from app.services.course_resolver import canonical_course_code, compact_course_code
+
+    canon = canonical_course_code(raw_code)
+    comp = compact_course_code(canon)
+    if not comp:
+        return "", None
+
+    c_row = (
+        await session.execute(
+            select(Course.course_title)
+            .where(func.upper(func.replace(Course.course_code, " ", "")) == comp)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if c_row and c_row.strip():
+        return canon, c_row.strip()
+
+    g_row = (
+        await session.execute(
+            select(GenEdCatalogCourse.course_title)
+            .where(func.upper(func.replace(GenEdCatalogCourse.course_code, " ", "")) == comp)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if g_row and g_row.strip():
+        return canon, g_row.strip()
+
+    s_row = (
+        await session.execute(
+            select(CourseSyllabus.course_name)
+            .where(func.upper(func.replace(CourseSyllabus.course_code, " ", "")) == comp)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if s_row and s_row.strip():
+        return canon, s_row.strip()
+
+    return canon, None
+
+
 async def upsert_academic_feedback(
     session: AsyncSession,
     web_user_id: int,
@@ -2662,36 +2811,113 @@ async def upsert_academic_feedback(
     would_take_again: Optional[bool] = None,
     moderation_status: str = "approved",
     push_to_remote: bool = True,
+    instructor_name: Optional[str] = None,
+    course_code: Optional[str] = None,
+    course_title: Optional[str] = None,
+    linked_courses_json: Optional[str] = None,
+    would_take_again_provided: bool = False,
 ) -> Tuple[AcademicFeedback, bool]:
-    """Create or update a user's single feedback for (target_type, target_key).
+    """Create or update a user's single feedback for (target_type, target_key, course_code).
 
-    Enforces 1 rating per verified student per instructor/course. Returns (feedback, was_updated).
+    Enforces 1 rating per verified student per (instructor, course) or (course). Returns (feedback, was_updated).
     """
+    from app.services.course_resolver import build_course_catalog_index, canonical_course_code
+
     clamped_rating = max(1, min(5, int(rating)))
     clean_type = target_type.strip().lower()
     clean_key = target_key.strip()[:160]
-    clean_course = course_name.strip()[:256] if course_name and course_name.strip() else None
+    clean_title = (target_title or clean_key).strip()[:256]
+    clean_course_raw = course_name.strip()[:256] if course_name and course_name.strip() else None
     clean_status = "flagged" if moderation_status == "flagged" else "approved"
     now_utc = datetime.now(timezone.utc)
+
+    # Resolve standardized instructor_name & course_code / course_title
+    resolved_inst: Optional[str] = None
+    if clean_type == "instructor":
+        resolved_inst = (instructor_name or clean_title or clean_key).strip()[:160] or None
+    elif instructor_name and instructor_name.strip():
+        resolved_inst = instructor_name.strip()[:160]
+
+    resolved_code: Optional[str] = None
+    resolved_title: Optional[str] = (course_title or "").strip()[:256] or None
+    resolved_linked_json: Optional[str] = linked_courses_json
+
+    if clean_type == "course":
+        raw_code_src = course_code or clean_key
+        canon_code, db_title = await _lookup_official_course_title(session, raw_code_src)
+        resolved_code = (canon_code or clean_key)[:32]
+        if not resolved_title:
+            if db_title:
+                resolved_title = db_title[:256]
+            elif "—" in clean_title:
+                resolved_title = clean_title.split("—", 1)[1].strip()[:256] or None
+            elif " - " in clean_title:
+                resolved_title = clean_title.split(" - ", 1)[1].strip()[:256] or None
+        clean_key = resolved_code[:160]
+        if resolved_title:
+            clean_title = f"{resolved_code} — {resolved_title}"[:256]
+            clean_course_raw = f"{resolved_code} - {resolved_title}"[:256]
+        else:
+            clean_course_raw = resolved_code[:256]
+    else:
+        # Instructor review with optional course
+        if course_code and course_code.strip():
+            canon_code, db_title = await _lookup_official_course_title(session, course_code)
+            resolved_code = (canon_code or canonical_course_code(course_code))[:32] or None
+            if not resolved_title and db_title:
+                resolved_title = db_title[:256]
+            if resolved_code and not clean_course_raw:
+                clean_course_raw = (
+                    f"{resolved_code} - {resolved_title}" if resolved_title else resolved_code
+                )[:256]
+        elif clean_course_raw:
+            # Try deterministic resolution on free-text course name
+            try:
+                catalog = await build_course_catalog_index(session)
+                hits = catalog.resolve_raw_course(clean_course_raw, professor_name=resolved_inst)
+                if hits:
+                    resolved_code = hits[0]["code"][:32]
+                    resolved_title = hits[0]["title"][:256]
+                    resolved_linked_json = json.dumps(hits, ensure_ascii=False)
+            except Exception:
+                pass
+
+    if resolved_code and not resolved_linked_json:
+        resolved_linked_json = json.dumps(
+            [{"code": resolved_code, "title": resolved_title or resolved_code}],
+            ensure_ascii=False,
+        )
 
     existing_stmt = select(AcademicFeedback).where(
         AcademicFeedback.web_user_id == web_user_id,
         AcademicFeedback.target_type == clean_type,
         func.upper(AcademicFeedback.target_key) == clean_key.upper(),
+        func.upper(func.coalesce(AcademicFeedback.course_code, "")) == (resolved_code or "").upper(),
     )
     existing = (await session.execute(existing_stmt)).scalar_one_or_none()
     was_updated = existing is not None
 
     if existing:
-        existing.target_title = target_title.strip()[:256]
+        existing.target_title = clean_title
         if target_subtitle is not None:
             existing.target_subtitle = target_subtitle.strip()[:256] or existing.target_subtitle
+        if resolved_inst is not None:
+            existing.instructor_name = resolved_inst
+        elif clean_type == "course":
+            existing.instructor_name = None
+        existing.course_code = resolved_code
+        existing.course_title = resolved_title
+        existing.linked_courses_json = resolved_linked_json
         existing.rating = clamped_rating
         existing.comment = comment.strip()[:2000]
         existing.is_anonymous = bool(is_anonymous)
-        if clean_course is not None:
-            existing.course_name = clean_course
-        if would_take_again is not None:
+        if clean_course_raw is not None:
+            existing.course_name = clean_course_raw
+        elif resolved_code is None:
+            existing.course_name = None
+        if would_take_again_provided:
+            existing.would_take_again = would_take_again
+        elif would_take_again is not None:
             existing.would_take_again = would_take_again
         existing.updated_at = now_utc
         fb = existing
@@ -2700,12 +2926,16 @@ async def upsert_academic_feedback(
             web_user_id=web_user_id,
             target_type=clean_type,
             target_key=clean_key,
-            target_title=target_title.strip()[:256],
+            target_title=clean_title,
             target_subtitle=target_subtitle.strip()[:256] if target_subtitle else None,
+            instructor_name=resolved_inst,
+            course_code=resolved_code,
+            course_title=resolved_title,
+            linked_courses_json=resolved_linked_json,
             rating=clamped_rating,
             comment=comment.strip()[:2000],
             is_anonymous=bool(is_anonymous),
-            course_name=clean_course,
+            course_name=clean_course_raw,
             would_take_again=would_take_again,
             moderation_status=clean_status,
             updated_at=now_utc,
@@ -2748,6 +2978,9 @@ async def create_academic_feedback(
     would_take_again: Optional[bool] = None,
     moderation_status: str = "approved",
     push_to_remote: bool = True,
+    instructor_name: Optional[str] = None,
+    course_code: Optional[str] = None,
+    course_title: Optional[str] = None,
 ) -> AcademicFeedback:
     """Backward-compatible wrapper returning the created/updated AcademicFeedback row."""
     fb, _ = await upsert_academic_feedback(
@@ -2764,6 +2997,9 @@ async def create_academic_feedback(
         would_take_again=would_take_again,
         moderation_status=moderation_status,
         push_to_remote=push_to_remote,
+        instructor_name=instructor_name,
+        course_code=course_code,
+        course_title=course_title,
     )
     return fb
 
@@ -2794,6 +3030,116 @@ async def approve_academic_feedback(
     return fb
 
 
+async def get_feedback_votes_map(
+    session: AsyncSession,
+    feedbacks: List[AcademicFeedback],
+    viewer_user_id: Optional[int] = None,
+) -> Dict[int, Dict[str, int]]:
+    """Compute combined (JenzaReviews + local AUA Hub) vote totals and viewer's vote per feedback_id."""
+    if not feedbacks:
+        return {}
+
+    fb_ids = [int(fb.id) for fb in feedbacks if fb.id is not None]
+    remote_ids = [int(fb.remote_review_id) for fb in feedbacks if fb.remote_review_id is not None]
+
+    jenza_votes: Dict[int, Tuple[int, int]] = {}
+    if remote_ids:
+        jr_rows = (
+            await session.execute(
+                select(JenzaReview.id, JenzaReview.upvotes, JenzaReview.downvotes).where(
+                    JenzaReview.id.in_(remote_ids)
+                )
+            )
+        ).all()
+        for rid, up, down in jr_rows:
+            jenza_votes[int(rid)] = (int(up or 0), int(down or 0))
+
+    local_up: Dict[int, int] = defaultdict(int)
+    local_down: Dict[int, int] = defaultdict(int)
+    viewer_votes: Dict[int, int] = {}
+    if fb_ids:
+        lv_rows = (
+            await session.execute(
+                select(
+                    AcademicFeedbackVote.feedback_id,
+                    AcademicFeedbackVote.web_user_id,
+                    AcademicFeedbackVote.vote,
+                ).where(AcademicFeedbackVote.feedback_id.in_(fb_ids))
+            )
+        ).all()
+        for fid, uid, v in lv_rows:
+            fid_i = int(fid)
+            val = int(v or 0)
+            if val > 0:
+                local_up[fid_i] += 1
+            elif val < 0:
+                local_down[fid_i] += 1
+            if viewer_user_id is not None and int(uid) == int(viewer_user_id):
+                viewer_votes[fid_i] = val
+
+    out: Dict[int, Dict[str, int]] = {}
+    for fb in feedbacks:
+        fid_i = int(fb.id)
+        j_up, j_down = jenza_votes.get(int(fb.remote_review_id), (0, 0)) if fb.remote_review_id is not None else (0, 0)
+        tot_up = j_up + local_up.get(fid_i, 0)
+        tot_down = j_down + local_down.get(fid_i, 0)
+        out[fid_i] = {
+            "upvotes": tot_up,
+            "downvotes": tot_down,
+            "vote_score": tot_up - tot_down,
+            "user_vote": viewer_votes.get(fid_i, 0),
+        }
+    return out
+
+
+async def toggle_academic_feedback_vote(
+    session: AsyncSession,
+    feedback_id: int,
+    web_user_id: int,
+    vote: int,
+) -> Optional[Dict[str, int]]:
+    """Apply (+1 agree, -1 disagree, 0 clear; clicking active vote toggles off) and return updated totals."""
+    if vote not in (-1, 0, 1):
+        raise ValueError("Vote must be -1, 0, or 1.")
+
+    fb = (
+        await session.execute(select(AcademicFeedback).where(AcademicFeedback.id == feedback_id))
+    ).scalar_one_or_none()
+    if not fb:
+        return None
+
+    existing = (
+        await session.execute(
+            select(AcademicFeedbackVote).where(
+                AcademicFeedbackVote.feedback_id == feedback_id,
+                AcademicFeedbackVote.web_user_id == web_user_id,
+            )
+        )
+    ).scalar_one_or_none()
+
+    now_utc = datetime.now(timezone.utc)
+    if vote == 0 or (existing is not None and int(existing.vote) == vote):
+        if existing is not None:
+            await session.delete(existing)
+    elif existing is not None:
+        existing.vote = vote
+        existing.updated_at = now_utc
+    else:
+        session.add(
+            AcademicFeedbackVote(
+                feedback_id=feedback_id,
+                web_user_id=web_user_id,
+                vote=vote,
+                created_at=now_utc,
+                updated_at=now_utc,
+            )
+        )
+    await session.commit()
+
+    votes_map = await get_feedback_votes_map(session, [fb], viewer_user_id=web_user_id)
+    return votes_map.get(int(fb.id), {"upvotes": 0, "downvotes": 0, "vote_score": 0, "user_vote": 0})
+
+
 async def list_academic_feedbacks(
     session: AsyncSession,
     target_type: str = "instructor",
@@ -2802,35 +3148,87 @@ async def list_academic_feedbacks(
     only_user_id: Optional[int] = None,
     viewer_user_id: Optional[int] = None,
     is_admin: bool = False,
+    sort_by: str = "newest",
     limit: int = 100,
 ) -> Tuple[List[AcademicFeedback], Dict[str, Any]]:
-    """List feedbacks for instructors or courses with approved-only rating stats."""
-    t_type = target_type.strip().lower()
-    base_conditions = [AcademicFeedback.target_type == t_type]
+    """List feedbacks for instructors or courses with unified cross-tab visibility, sorting, and stats."""
+    from app.services.course_resolver import canonical_course_code, compact_course_code
 
-    if target_key and target_key.strip():
-        base_conditions.append(func.upper(AcademicFeedback.target_key) == target_key.strip().upper())
+    t_type = target_type.strip().lower()
+    base_conditions = []
+
+    if t_type == "instructor":
+        base_conditions.append(
+            or_(
+                AcademicFeedback.target_type == "instructor",
+                and_(
+                    AcademicFeedback.instructor_name.is_not(None),
+                    AcademicFeedback.instructor_name != "",
+                ),
+            )
+        )
+        if target_key and target_key.strip():
+            tk_up = target_key.strip().upper()
+            base_conditions.append(
+                func.upper(func.coalesce(AcademicFeedback.instructor_name, AcademicFeedback.target_key)) == tk_up
+            )
+    else:
+        base_conditions.append(
+            or_(
+                AcademicFeedback.target_type == "course",
+                and_(
+                    AcademicFeedback.course_code.is_not(None),
+                    AcademicFeedback.course_code != "",
+                ),
+            )
+        )
+        if target_key and target_key.strip():
+            comp_key = compact_course_code(target_key)
+            canon_key = canonical_course_code(target_key)
+            base_conditions.append(
+                or_(
+                    func.upper(
+                        func.replace(
+                            func.coalesce(AcademicFeedback.course_code, AcademicFeedback.target_key),
+                            " ",
+                            "",
+                        )
+                    ) == comp_key,
+                    AcademicFeedback.linked_courses_json.ilike(f'%"{canon_key}"%'),
+                )
+            )
 
     if only_user_id is not None:
         base_conditions.append(AcademicFeedback.web_user_id == only_user_id)
 
     if search_query and search_query.strip():
-        q = f"%{search_query.strip()}%"
-        base_conditions.append(
-            or_(
-                AcademicFeedback.target_key.ilike(q),
-                AcademicFeedback.target_title.ilike(q),
-                AcademicFeedback.target_subtitle.ilike(q),
-                AcademicFeedback.comment.ilike(q),
+        q_clean = search_query.strip()
+        q = f"%{q_clean}%"
+        comp_q = compact_course_code(q_clean)
+        q_clauses = [
+            AcademicFeedback.target_key.ilike(q),
+            AcademicFeedback.target_title.ilike(q),
+            AcademicFeedback.target_subtitle.ilike(q),
+            AcademicFeedback.instructor_name.ilike(q),
+            AcademicFeedback.course_code.ilike(q),
+            AcademicFeedback.course_title.ilike(q),
+            AcademicFeedback.course_name.ilike(q),
+            AcademicFeedback.comment.ilike(q),
+        ]
+        if comp_q and len(comp_q) >= 3:
+            q_clauses.append(
+                func.upper(func.replace(func.coalesce(AcademicFeedback.course_code, ""), " ", "")).like(f"%{comp_q}%")
             )
-        )
+        base_conditions.append(or_(*q_clauses))
 
     # Stats ALWAYS exclude flagged/unapproved reviews
     stats_stmt = select(
         func.count(AcademicFeedback.id),
         func.avg(AcademicFeedback.rating),
+        func.count(AcademicFeedback.id).filter(AcademicFeedback.would_take_again.is_(True)),
+        func.count(AcademicFeedback.id).filter(AcademicFeedback.would_take_again.is_not(None)),
     ).where(*base_conditions, AcademicFeedback.moderation_status == "approved")
-    cnt, avg_val = (await session.execute(stats_stmt)).one()
+    cnt, avg_val, wta_yes, wta_tot = (await session.execute(stats_stmt)).one()
 
     list_conditions = list(base_conditions)
     if not is_admin:
@@ -2844,17 +3242,64 @@ async def list_academic_feedbacks(
         else:
             list_conditions.append(AcademicFeedback.moderation_status == "approved")
 
-    stmt = (
-        select(AcademicFeedback)
-        .options(selectinload(AcademicFeedback.web_user))
-        .where(*list_conditions)
-        .order_by(AcademicFeedback.created_at.desc())
-        .limit(limit)
-    )
+    clean_sort = (sort_by or "newest").strip().lower()
+    if clean_sort == "most_agreed":
+        local_votes_sq = (
+            select(
+                AcademicFeedbackVote.feedback_id.label("fb_id"),
+                func.coalesce(func.sum(AcademicFeedbackVote.vote), 0).label("local_score"),
+            )
+            .group_by(AcademicFeedbackVote.feedback_id)
+            .subquery()
+        )
+        score_expr = (
+            func.coalesce(JenzaReview.upvotes, 0)
+            - func.coalesce(JenzaReview.downvotes, 0)
+            + func.coalesce(local_votes_sq.c.local_score, 0)
+        )
+        stmt = (
+            select(AcademicFeedback)
+            .outerjoin(JenzaReview, AcademicFeedback.remote_review_id == JenzaReview.id)
+            .outerjoin(local_votes_sq, AcademicFeedback.id == local_votes_sq.c.fb_id)
+            .options(selectinload(AcademicFeedback.web_user))
+            .where(*list_conditions)
+            .order_by(score_expr.desc(), AcademicFeedback.created_at.desc(), AcademicFeedback.id.desc())
+            .limit(limit)
+        )
+    elif clean_sort == "highest_rated":
+        stmt = (
+            select(AcademicFeedback)
+            .options(selectinload(AcademicFeedback.web_user))
+            .where(*list_conditions)
+            .order_by(AcademicFeedback.rating.desc(), AcademicFeedback.created_at.desc(), AcademicFeedback.id.desc())
+            .limit(limit)
+        )
+    elif clean_sort == "lowest_rated":
+        stmt = (
+            select(AcademicFeedback)
+            .options(selectinload(AcademicFeedback.web_user))
+            .where(*list_conditions)
+            .order_by(AcademicFeedback.rating.asc(), AcademicFeedback.created_at.desc(), AcademicFeedback.id.desc())
+            .limit(limit)
+        )
+    else:
+        stmt = (
+            select(AcademicFeedback)
+            .options(selectinload(AcademicFeedback.web_user))
+            .where(*list_conditions)
+            .order_by(AcademicFeedback.created_at.desc(), AcademicFeedback.id.desc())
+            .limit(limit)
+        )
+
     items = list((await session.execute(stmt)).scalars().all())
+    wta_yes_i = int(wta_yes or 0)
+    wta_tot_i = int(wta_tot or 0)
     summary = {
         "total_reviews": int(cnt or 0),
         "avg_rating": round(float(avg_val or 0.0), 2) if cnt else 0.0,
+        "would_take_again_yes": wta_yes_i,
+        "would_take_again_total": wta_tot_i,
+        "would_take_again_pct": int(round((wta_yes_i * 100.0) / wta_tot_i)) if wta_tot_i else None,
     }
     return items, summary
 

@@ -203,25 +203,39 @@ def _normalize_name(name: str) -> str:
     return " ".join((name or "").strip().split()).lower()
 
 
+def _format_remote_course_label(feedback: AcademicFeedback) -> Optional[str]:
+    """Build a clean standardized course label for remote jenzareviews."""
+    c_code = (getattr(feedback, "course_code", None) or "").strip()
+    c_title = (getattr(feedback, "course_title", None) or "").strip()
+    if c_code and c_title and c_title.lower() != c_code.lower():
+        return f"{c_code} - {c_title}"[:256]
+    if c_code:
+        return c_code[:256]
+    raw = (feedback.course_name or "").strip()
+    if raw:
+        return raw[:256]
+    if feedback.target_type == "course":
+        return (feedback.target_key or feedback.target_title or "").strip()[:256] or None
+    return None
+
+
 def _extract_candidate_professor_name(feedback: AcademicFeedback) -> Tuple[Optional[str], Optional[str], Optional[str]]:
     """Determine (professor_name, department, course_label) from a local AcademicFeedback record."""
+    course_label = _format_remote_course_label(feedback)
+    explicit_inst = (getattr(feedback, "instructor_name", None) or "").strip()
+
     if feedback.target_type == "instructor":
-        prof_name = (feedback.target_title or feedback.target_key or "").strip()
+        prof_name = (explicit_inst or feedback.target_title or feedback.target_key or "").strip()
         dept = (feedback.target_subtitle or "").strip() or None
-        course_label = (feedback.course_name or "").strip() or None
+        if _normalize_name(prof_name) in _NON_PERSON_INSTRUCTOR_NAMES:
+            return None, dept, course_label
         return prof_name, dept, course_label
 
-    # For course feedbacks: target_key is course code (e.g. "CHSS195"), target_subtitle is instructor(s)
-    course_label = (feedback.course_name or feedback.target_key or feedback.target_title or "").strip() or None
-    subtitle = (feedback.target_subtitle or "").strip()
-    if not subtitle:
-        return None, None, course_label
+    # For course feedbacks: only push to remote professor if an instructor was explicitly linked
+    if explicit_inst and _normalize_name(explicit_inst) not in _NON_PERSON_INSTRUCTOR_NAMES:
+        return explicit_inst, None, course_label
 
-    # If multiple instructors are listed comma-separated, take the primary instructor
-    first_instructor = subtitle.split(",")[0].strip()
-    if _normalize_name(first_instructor) in _NON_PERSON_INSTRUCTOR_NAMES:
-        return None, None, course_label
-    return first_instructor, None, course_label
+    return None, None, course_label
 
 
 def _ensure_aware_utc(dt: Optional[datetime]) -> Optional[datetime]:
@@ -571,13 +585,14 @@ async def update_anonymized_review_on_remote(
         remote_id = await push_anonymized_review_to_remote(session, feedback)
         return remote_id is not None
 
+    course_label = _format_remote_course_label(feedback)
     anon_payload = anonymize_review_payload(
         {
             "web_user_id": feedback.web_user_id,
             "professor_id": feedback.remote_professor_id,
             "rating": feedback.rating,
             "comment": feedback.comment,
-            "course": feedback.course_name,
+            "course": course_label,
             "would_take_again": feedback.would_take_again,
         }
     )
@@ -590,8 +605,8 @@ async def update_anonymized_review_on_remote(
             UPDATE public.reviews
             SET rating = $1,
                 comment = $2,
-                course = COALESCE($3, course),
-                would_take_again = COALESCE($4, would_take_again),
+                course = $3,
+                would_take_again = $4,
                 user_id = NULL
             WHERE id = $5
             """,
@@ -896,10 +911,16 @@ async def sync_jenzareviews_from_remote() -> Dict[str, Any]:
                     if existing_fb is not None:
                         # Update fields from remote if changed, preserving local web_user_id & is_anonymous
                         existing_fb.remote_professor_id = pid
+                        existing_fb.instructor_name = prof_name[:160]
                         existing_fb.rating = int_rating
                         if comment_text:
                             existing_fb.comment = comment_text
-                        existing_fb.course_name = course_text
+                        if (existing_fb.course_name or None) != course_text:
+                            existing_fb.course_name = course_text
+                            # Clear cached standardization so resolver re-runs on the new course string
+                            existing_fb.course_code = None
+                            existing_fb.course_title = None
+                            existing_fb.linked_courses_json = None
                         existing_fb.would_take_again = wta
                         if not existing_fb.target_subtitle and subtitle:
                             existing_fb.target_subtitle = subtitle
@@ -910,6 +931,7 @@ async def sync_jenzareviews_from_remote() -> Dict[str, Any]:
                             target_key=prof_name,
                             target_title=prof_name,
                             target_subtitle=subtitle,
+                            instructor_name=prof_name[:160],
                             rating=int_rating,
                             comment=comment_text,
                             is_anonymous=True,
@@ -924,6 +946,17 @@ async def sync_jenzareviews_from_remote() -> Dict[str, Any]:
                         fb_by_remote_id[rid] = new_fb
 
                 await session.commit()
+
+                # 7. Standardize any newly synced courses using alias cache + deterministic resolver (0 AI tokens)
+                try:
+                    from app.services.course_resolver import resolve_and_cache_courses_for_feedbacks
+                    await resolve_and_cache_courses_for_feedbacks(
+                        session,
+                        use_gemini_for_unmatched=False,
+                        limit_only_missing=True,
+                    )
+                except Exception as cr_exc:
+                    logger.warning("Post-sync course standardization failed: %s", cr_exc)
 
             _last_sync_status.update(
                 {

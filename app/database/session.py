@@ -701,10 +701,66 @@ async def init_db() -> None:
             )
         )
         await conn.execute(
+            text("DROP INDEX IF EXISTS uq_academic_feedback_user_target;")
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE academic_feedbacks ADD COLUMN IF NOT EXISTS instructor_name VARCHAR(160);"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE academic_feedbacks ADD COLUMN IF NOT EXISTS course_code VARCHAR(32);"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE academic_feedbacks ADD COLUMN IF NOT EXISTS course_title VARCHAR(256);"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE academic_feedbacks ADD COLUMN IF NOT EXISTS linked_courses_json TEXT;"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_academic_feedbacks_instructor_name ON academic_feedbacks (instructor_name);"
+            )
+        )
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_academic_feedbacks_course_code ON academic_feedbacks (course_code);"
+            )
+        )
+        await conn.execute(
             text(
                 """
-                CREATE UNIQUE INDEX IF NOT EXISTS uq_academic_feedback_user_target
-                ON academic_feedbacks (web_user_id, target_type, UPPER(target_key))
+                UPDATE academic_feedbacks
+                SET instructor_name = target_title
+                WHERE target_type = 'instructor' AND instructor_name IS NULL AND target_title IS NOT NULL;
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                UPDATE academic_feedbacks
+                SET course_code = UPPER(TRIM(target_key))
+                WHERE target_type = 'course' AND course_code IS NULL AND target_key IS NOT NULL;
+                """
+            )
+        )
+        await conn.execute(
+            text(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_academic_feedback_user_target_course
+                ON academic_feedbacks (
+                    web_user_id,
+                    target_type,
+                    UPPER(target_key),
+                    UPPER(COALESCE(course_code, ''))
+                )
                 WHERE web_user_id IS NOT NULL;
                 """
             )

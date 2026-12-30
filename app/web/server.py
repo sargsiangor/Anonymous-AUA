@@ -102,6 +102,7 @@ from app.database.web_crud import (
     get_anon_post_reactions_map,
     get_course_syllabus_by_id,
     get_feedback_catalog,
+    get_feedback_votes_map,
     get_full_admin_stata_payload,
     get_message_reactions,
     get_or_create_web_user_persistent_invite_link,
@@ -149,6 +150,7 @@ from app.database.web_crud import (
     serialize_gened_catalog_course,
     serialize_user_course,
     serialize_user_notification,
+    toggle_academic_feedback_vote,
     toggle_anon_comment_reaction,
     toggle_anon_post_reaction,
     toggle_spam_chat_reaction,
@@ -1329,6 +1331,7 @@ def serialize_academic_feedback(
     fb: AcademicFeedback,
     current_user_id: Optional[int] = None,
     is_admin: bool = False,
+    vote_info: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     u = fb.web_user
     is_deleted = getattr(u, "is_deleted", False) or (u and u.name == "Deleted Account")
@@ -1351,16 +1354,53 @@ def serialize_academic_feedback(
         author_bio = "" if is_deleted else ((u.bio or "") if u else "")
         author_inbox_link = "" if is_deleted else ((u.inbox_link or "") if u else "")
 
+    linked_courses: List[Dict[str, str]] = []
+    raw_linked = getattr(fb, "linked_courses_json", None)
+    if raw_linked:
+        try:
+            parsed_lc = json.loads(raw_linked)
+            if isinstance(parsed_lc, list):
+                linked_courses = [
+                    {"code": str(x.get("code") or "").strip(), "title": str(x.get("title") or "").strip()}
+                    for x in parsed_lc
+                    if isinstance(x, dict) and x.get("code")
+                ]
+        except Exception:
+            linked_courses = []
+
+    c_code = (getattr(fb, "course_code", None) or "").strip()
+    c_title = (getattr(fb, "course_title", None) or "").strip()
+    if not linked_courses and c_code:
+        linked_courses = [{"code": c_code, "title": c_title or c_code}]
+
+    inst_name = (getattr(fb, "instructor_name", None) or "").strip()
+    if not inst_name and fb.target_type == "instructor":
+        inst_name = (fb.target_title or fb.target_key or "").strip()
+
+    vi = vote_info or {}
+    upvotes = int(vi.get("upvotes", 0) or 0)
+    downvotes = int(vi.get("downvotes", 0) or 0)
+    vote_score = int(vi.get("vote_score", upvotes - downvotes))
+    user_vote = int(vi.get("user_vote", 0) or 0)
+
     return {
         "id": fb.id,
         "target_type": fb.target_type,
         "target_key": fb.target_key,
         "target_title": fb.target_title,
         "target_subtitle": fb.target_subtitle or "",
+        "instructor_name": inst_name,
+        "course_code": c_code,
+        "course_title": c_title,
+        "course_name": getattr(fb, "course_name", None) or "",
+        "linked_courses": linked_courses,
         "rating": fb.rating,
         "comment": fb.comment,
-        "course_name": getattr(fb, "course_name", None) or "",
         "would_take_again": getattr(fb, "would_take_again", None),
+        "upvotes": upvotes,
+        "downvotes": downvotes,
+        "vote_score": vote_score,
+        "user_vote": user_vote,
         "is_anonymous": fb.is_anonymous or fb.web_user_id is None,
         "is_owner": is_owner,
         "can_delete": can_delete,
@@ -5989,6 +6029,9 @@ async def api_list_feedbacks(request: web.Request) -> web.Response:
     target_key = (request.query.get("target_key") or "").strip() or None
     mine = request.query.get("mine") == "1"
     only_uid = user.id if (mine and user) else None
+    sort_by = (request.query.get("sort") or "newest").strip().lower()
+    if sort_by not in ("newest", "most_agreed", "highest_rated", "lowest_rated"):
+        sort_by = "newest"
 
     async with get_db_session() as session:
         current_uid = user.id if user else None
@@ -6000,10 +6043,17 @@ async def api_list_feedbacks(request: web.Request) -> web.Response:
             only_user_id=only_uid,
             viewer_user_id=current_uid,
             is_admin=is_admin,
+            sort_by=sort_by,
             limit=120,
         )
+        votes_map = await get_feedback_votes_map(session, items, viewer_user_id=current_uid)
         serialized = [
-            serialize_academic_feedback(fb, current_user_id=current_uid, is_admin=is_admin)
+            serialize_academic_feedback(
+                fb,
+                current_user_id=current_uid,
+                is_admin=is_admin,
+                vote_info=votes_map.get(int(fb.id)),
+            )
             for fb in items
         ]
 
@@ -6011,6 +6061,7 @@ async def api_list_feedbacks(request: web.Request) -> web.Response:
         {
             "target_type": target_type,
             "target_key": target_key,
+            "sort": sort_by,
             "summary": summary,
             "feedbacks": serialized,
             "is_admin": is_admin,
@@ -6046,9 +6097,22 @@ async def api_create_feedback(request: web.Request) -> web.Response:
     target_subtitle = (data.get("target_subtitle") or "").strip()
     comment = (data.get("comment") or "").strip()
     is_anonymous = bool(data.get("is_anonymous", True))
+    instructor_name = (data.get("instructor_name") or "").strip() or None
+    course_code = (data.get("course_code") or "").strip() or None
+    course_title = (data.get("course_title") or "").strip() or None
     course_name = (data.get("course_name") or data.get("course") or "").strip() or None
+    wta_provided = "would_take_again" in data
     wta_raw = data.get("would_take_again")
-    would_take_again = bool(wta_raw) if wta_raw is not None else None
+    if wta_raw is None or wta_raw == "":
+        would_take_again = None
+    elif isinstance(wta_raw, bool):
+        would_take_again = wta_raw
+    elif str(wta_raw).strip().lower() in ("true", "1", "yes"):
+        would_take_again = True
+    elif str(wta_raw).strip().lower() in ("false", "0", "no"):
+        would_take_again = False
+    else:
+        would_take_again = None
 
     try:
         rating = max(1, min(5, int(data.get("rating", 5))))
@@ -6086,6 +6150,7 @@ async def api_create_feedback(request: web.Request) -> web.Response:
             target_type=target_type,
             target_key=target_key,
             comment=comment,
+            course_code=course_code if target_type == "instructor" else (course_code or target_key),
         ):
             return web.json_response(
                 {"error": "You already posted this exact comment on another review. Please write specific feedback for this selection."},
@@ -6130,11 +6195,16 @@ async def api_create_feedback(request: web.Request) -> web.Response:
             rating=rating,
             comment=comment,
             is_anonymous=is_anonymous,
+            instructor_name=instructor_name,
+            course_code=course_code,
+            course_title=course_title,
             course_name=course_name,
             would_take_again=would_take_again,
+            would_take_again_provided=wta_provided,
             moderation_status=mod_status,
         )
         held_for_review = (not was_updated) and fb.moderation_status == "flagged"
+        votes_map = await get_feedback_votes_map(session, [fb], viewer_user_id=user.id)
 
         if held_for_review:
             bot = request.app.get("bot") or _BOT_INSTANCE
@@ -6160,9 +6230,52 @@ async def api_create_feedback(request: web.Request) -> web.Response:
                 "ok": True,
                 "was_updated": was_updated,
                 "held_for_review": held_for_review,
-                "feedback": serialize_academic_feedback(fb, current_user_id=user.id, is_admin=is_admin),
+                "feedback": serialize_academic_feedback(
+                    fb,
+                    current_user_id=user.id,
+                    is_admin=is_admin,
+                    vote_info=votes_map.get(int(fb.id)),
+                ),
             }
         )
+
+
+@routes.post("/api/feedbacks/{feedback_id}/vote")
+async def api_vote_feedback(request: web.Request) -> web.Response:
+    user = await get_current_web_user(request)
+    if not user:
+        return web.json_response({"error": "Please sign in with your AUA account to vote on reviews."}, status=401)
+
+    is_admin = is_web_admin(user)
+    if not is_admin:
+        ok_lim, retry_sec = check_rate_limit("feedback_vote", str(user.id), max_calls=40, window_sec=60)
+        if not ok_lim:
+            return web.json_response({"error": f"Slow down a bit! Try again in {retry_sec}s."}, status=429)
+
+    try:
+        feedback_id = int(request.match_info["feedback_id"])
+    except ValueError:
+        return web.json_response({"error": "Invalid feedback ID."}, status=400)
+
+    try:
+        data = await request.json()
+        vote = int(data.get("vote"))
+        if vote not in (-1, 0, 1):
+            raise ValueError("invalid vote")
+    except Exception:
+        return web.json_response({"error": "Vote must be 1 (agree), -1 (disagree), or 0 (clear)."}, status=400)
+
+    async with get_db_session() as session:
+        result = await toggle_academic_feedback_vote(
+            session=session,
+            feedback_id=feedback_id,
+            web_user_id=user.id,
+            vote=vote,
+        )
+        if result is None:
+            return web.json_response({"error": "Feedback not found."}, status=404)
+
+    return web.json_response({"ok": True, "feedback_id": feedback_id, **result})
 
 
 @routes.post("/api/feedbacks/{feedback_id}/approve")
